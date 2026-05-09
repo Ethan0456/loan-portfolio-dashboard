@@ -89,6 +89,7 @@ def run_validation(
     borrower_table = _find_table(table_registry, ["borrower", "client", "customer"])
     schedule_table = _find_table(table_registry, ["schedule", "payment_schedule"])
     collections_table = _find_table(table_registry, ["collection", "transaction"])
+    collateral_table = _find_table(table_registry, ["collateral", "security"])
 
     if not loan_table:
         report.errors.append("Could not identify a loan master table in uploaded files.")
@@ -101,9 +102,28 @@ def run_validation(
         report.info.append(f"Schedule table: {schedule_table}")
     if collections_table:
         report.info.append(f"Collections/transactions table: {collections_table}")
+    if collateral_table:
+        report.info.append(f"Collateral table: {collateral_table}")
 
     # --- Load main loan DataFrame ---
     loan_df = con.execute(f"SELECT * FROM {loan_table}").df()
+
+    # --- Merge Borrower details if available ---
+    if borrower_table:
+        b_df = con.execute(f"SELECT * FROM {borrower_table}").df()
+        if "borrower_id" in loan_df.columns and "borrower_id" in b_df.columns:
+            cols_to_use = b_df.columns.difference(loan_df.columns).tolist() + ["borrower_id"]
+            loan_df = loan_df.merge(b_df[cols_to_use], on="borrower_id", how="left")
+
+    # --- Merge Collateral details if available ---
+    if collateral_table:
+        c_df = con.execute(f"SELECT * FROM {collateral_table}").df()
+        if "loan_id" in loan_df.columns and "loan_id" in c_df.columns:
+            cols_to_use = c_df.columns.difference(loan_df.columns).tolist() + ["loan_id"]
+            loan_df = loan_df.merge(c_df[cols_to_use], on="loan_id", how="left")
+        elif "collateral_id" in loan_df.columns and "collateral_id" in c_df.columns:
+            cols_to_use = c_df.columns.difference(loan_df.columns).tolist() + ["collateral_id"]
+            loan_df = loan_df.merge(c_df[cols_to_use], on="collateral_id", how="left")
 
     # --- 1. Snapshot date normalisation ---
     loan_df, snapped = _normalise_snapshot_date(loan_df, report)
