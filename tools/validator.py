@@ -1,0 +1,547 @@
+"""
+Data validation and derived-field computation tool.
+
+Responsibilities:
+  1. Referential integrity checks across tables.
+  2. Temporal consistency checks on date columns.
+  3. Completeness checks on required canonical fields for active loans.
+  4. Range checks on numeric fields.
+  5. Duplicate detection on (loan_id, snapshot_date).
+  6. Compute all derived canonical fields:
+       is_active_loan, dpd_bucket, remaining_tenor_months,
+       interest_outstanding, amount_collected, cohort_month, mob.
+  7. Register cleaned tables back into DuckDB.
+
+Entry point used by the Data Validation Agent:
+    report = run_validation(con, table_registry, dataset_type)
+"""
+
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Literal
+
+import duckdb
+import pandas as pd
+
+from canonical.model import dpd_to_bucket, DPD_BUCKET_ORDER
+
+from canonical.model import dpd_to_bucket, DPD_BUCKET_ORDER
+
+# Status codes used to categorise findings
+ACTIVE_LOAN_STATUSES_CLOSED = {
+    "closed", "foreclosed", "written_off", "written off",
+    "pre-closed", "pre_closed", "npa written off",
+}
+
+
+# ---------------------------------------------------------------------------
+# Result type
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ValidationReport:
+    errors: list[str] = field(default_factory=list)      # blocking issues
+    warnings: list[str] = field(default_factory=list)    # non-blocking issues
+    info: list[str] = field(default_factory=list)        # stats / assumptions
+    # Summary stats after validation
+    total_loans: int = 0
+    active_loans: int = 0
+    snapshot_dates: list[str] = field(default_factory=list)
+    latest_snapshot: str = ""
+
+    @property
+    def passed(self) -> bool:
+        return len(self.errors) == 0
+
+    def to_dict(self) -> dict:
+        return {
+            "passed": self.passed,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "info": self.info,
+            "total_loans": self.total_loans,
+            "active_loans": self.active_loans,
+            "snapshot_dates": self.snapshot_dates,
+            "latest_snapshot": self.latest_snapshot,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+def run_validation(
+    con: duckdb.DuckDBPyConnection,
+    table_registry: dict[str, str],   # {file_stem: duckdb_table_name}
+) -> ValidationReport:
+    """
+    Run all validation checks on the registered DuckDB tables.
+    Computes derived fields and re-registers cleaned tables.
+    Returns a ValidationReport.
+    """
+    report = ValidationReport()
+
+    # --- Identify which tables hold which data domains ---
+    loan_table = _find_table(table_registry, ["loan", "facilit", "loan_facilit"])
+    borrower_table = _find_table(table_registry, ["borrower", "client", "customer"])
+    schedule_table = _find_table(table_registry, ["schedule", "payment_schedule"])
+    collections_table = _find_table(table_registry, ["collection", "transaction"])
+
+    if not loan_table:
+        report.errors.append("Could not identify a loan master table in uploaded files.")
+        return report
+
+    report.info.append(f"Loan table: {loan_table}")
+    if borrower_table:
+        report.info.append(f"Borrower table: {borrower_table}")
+    if schedule_table:
+        report.info.append(f"Schedule table: {schedule_table}")
+    if collections_table:
+        report.info.append(f"Collections/transactions table: {collections_table}")
+
+    # --- Load main loan DataFrame ---
+    loan_df = con.execute(f"SELECT * FROM {loan_table}").df()
+
+    # --- 1. Snapshot date normalisation ---
+    loan_df, snapped = _normalise_snapshot_date(loan_df, report)
+
+    # --- 2. Date parsing ---
+    loan_df = _parse_dates(loan_df, ["snapshot_date", "disbursement_date", "maturity_date"], report)
+
+    # --- 3. Completeness check ---
+    _check_completeness(loan_df, report)
+
+    # --- 4. Range checks ---
+    _check_ranges(loan_df, report)
+
+    # --- 5. Duplicate detection ---
+    _check_duplicates(loan_df, report)
+
+    # --- 6. Compute derived fields on loan_df ---
+    loan_df = _compute_derived_fields(loan_df, report)
+
+    # --- 7. Referential integrity (if schedule/collections present) ---
+    coll_df = None
+    sched_df = None
+
+    if collections_table:
+        coll_df = con.execute(f"SELECT * FROM {collections_table}").df()
+        coll_df = _parse_dates(coll_df, ["actual_payment_date"], report)
+        _check_referential_integrity(loan_df, coll_df, "collections", report)
+        _check_temporal_consistency(loan_df, coll_df, report)
+        # Compute amount_collected if missing
+        coll_df = _compute_amount_collected(coll_df, report)
+
+    if schedule_table:
+        sched_df = con.execute(f"SELECT * FROM {schedule_table}").df()
+        sched_df = _parse_dates(sched_df, ["due_date"], report)
+        _check_referential_integrity(loan_df, sched_df, "schedule", report)
+
+    # --- 8. Compute interest_outstanding if not present ---
+    if "interest_outstanding" not in loan_df.columns or loan_df["interest_outstanding"].isna().all():
+        loan_df = _compute_interest_outstanding(loan_df, sched_df, coll_df, report)
+
+    # --- 9. Summary stats ---
+    report.total_loans = loan_df["loan_id"].nunique()
+    report.active_loans = int(loan_df[loan_df["is_active_loan"]]["loan_id"].nunique())
+    if "snapshot_date" in loan_df.columns:
+        snapshot_dates = sorted(
+            loan_df["snapshot_date"].dropna().unique().astype(str).tolist()
+        )
+    else:
+        snapshot_dates = []
+        report.warnings.append(
+            "snapshot_date column is absent — snapshot-level metrics will be unavailable."
+        )
+    report.snapshot_dates = snapshot_dates
+    report.latest_snapshot = snapshot_dates[-1] if snapshot_dates else ""
+    report.info.append(
+        f"Total unique loans: {report.total_loans:,} | "
+        f"Active: {report.active_loans:,} | "
+        f"Snapshots: {len(snapshot_dates)}"
+    )
+
+    # --- 10. Re-register cleaned tables ---
+    con.register("loans_clean", loan_df)
+    if coll_df is not None:
+        con.register("collections_clean", coll_df)
+    if sched_df is not None:
+        con.register("schedule_clean", sched_df)
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Table identification
+# ---------------------------------------------------------------------------
+
+def _find_table(registry: dict[str, str], keywords: list[str]) -> str | None:
+    for stem, tname in registry.items():
+        if any(kw in stem.lower() for kw in keywords):
+            return tname
+    return None
+
+
+# Known aliases for snapshot_date across different loan tape formats
+_SNAPSHOT_ALIASES = [
+    "snapshot_date",
+    "observation_month",
+    "reporting_date",
+    "report_date",
+    "as_of_date",
+    "reference_date",
+    "ref_date",
+    "valuation_date",
+    "cut_off_date",
+    "cutoff_date",
+    "period",
+    "month",
+]
+
+
+def _normalise_snapshot_date(
+    df: pd.DataFrame,
+    report: ValidationReport,
+) -> tuple[pd.DataFrame, bool]:
+    """
+    Ensure 'snapshot_date' is present by:
+      1. Using it directly if already named 'snapshot_date'.
+      2. Renaming the first matching alias column (_SNAPSHOT_ALIASES).
+      3. Converting YYYY-MM values to month-end.
+    """
+    # Step 1: find the source column
+    source_col: str | None = None
+    for alias in _SNAPSHOT_ALIASES:
+        if alias in df.columns:
+            source_col = alias
+            break
+
+    if source_col is None:
+        report.errors.append(
+            "Could not find a snapshot / observation date column. "
+            f"Looked for: {', '.join(_SNAPSHOT_ALIASES)}. "
+            "Ensure the CSV contains one of these columns, or that the "
+            "schema mapper mapped it to 'snapshot_date'."
+        )
+        return df, False
+
+    # Step 2: rename alias → canonical name
+    if source_col != "snapshot_date":
+        report.warnings.append(
+            f"Column '{source_col}' was renamed to 'snapshot_date' "
+            "(no column already named 'snapshot_date' was found)."
+        )
+        df = df.copy()
+        df = df.rename(columns={source_col: "snapshot_date"})
+
+    # Step 3: detect and convert YYYY-MM format
+    sample = (
+        df["snapshot_date"].dropna().iloc[0]
+        if not df["snapshot_date"].dropna().empty
+        else None
+    )
+    if sample is None:
+        return df, False
+
+    sample_str = str(sample).strip()
+    if len(sample_str) == 7 and sample_str[4] == "-":
+        df = df.copy()
+        df["snapshot_date"] = (
+            pd.to_datetime(df["snapshot_date"].astype(str), format="%Y-%m")
+            + pd.offsets.MonthEnd(0)
+        )
+        report.warnings.append(
+            "\u26a0\ufe0f  ASSUMPTION: snapshot_date was in YYYY-MM format. "
+            "Treated as the last calendar day of each month "
+            "(e.g. 2023-04 \u2192 2023-04-30). "
+            "This assumption is documented in README.md."
+        )
+        return df, True
+
+    return df, False
+
+
+
+# ---------------------------------------------------------------------------
+# 2. Date parsing
+# ---------------------------------------------------------------------------
+
+def _parse_dates(
+    df: pd.DataFrame,
+    cols: list[str],
+    report: ValidationReport,
+) -> pd.DataFrame:
+    df = df.copy()
+    for col in cols:
+        if col not in df.columns:
+            continue
+        try:
+            df[col] = pd.to_datetime(df[col], errors="coerce", dayfirst=False)
+            n_invalid = df[col].isna().sum()
+            if n_invalid > 0:
+                report.warnings.append(
+                    f"{col}: {n_invalid:,} values could not be parsed as dates and were set to NaT."
+                )
+        except Exception as e:
+            report.warnings.append(f"Could not parse {col} as dates: {e}")
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 3. Completeness checks
+# ---------------------------------------------------------------------------
+
+_REQUIRED_IN_LOAN_TABLE = [
+    "loan_id", "snapshot_date", "loan_status",
+    "disbursement_date", "maturity_date",
+    "annual_interest_rate", "principal_disbursed",
+    "principal_outstanding", "dpd",
+]
+
+
+def _check_completeness(df: pd.DataFrame, report: ValidationReport) -> None:
+    for col in _REQUIRED_IN_LOAN_TABLE:
+        if col not in df.columns:
+            report.errors.append(f"Required column '{col}' missing from loan table.")
+        else:
+            n_null = df[col].isna().sum()
+            pct = n_null / len(df) * 100 if len(df) else 0
+            if n_null > 0:
+                level = "errors" if pct > 5 else "warnings"
+                getattr(report, level).append(
+                    f"{col}: {n_null:,} null values ({pct:.1f}%)."
+                )
+
+
+# ---------------------------------------------------------------------------
+# 4. Range checks
+# ---------------------------------------------------------------------------
+
+def _check_ranges(df: pd.DataFrame, report: ValidationReport) -> None:
+    checks = [
+        ("principal_outstanding", 0, None),
+        ("principal_disbursed",   0, None),
+        ("dpd",                   0, None),
+        ("annual_interest_rate",  0, 100),
+    ]
+    for col, lo, hi in checks:
+        if col not in df.columns:
+            continue
+        series = pd.to_numeric(df[col], errors="coerce")
+        if lo is not None:
+            n = (series < lo).sum()
+            if n > 0:
+                report.warnings.append(f"{col}: {n:,} values below {lo} (expected ≥ {lo}).")
+        if hi is not None:
+            n = (series > hi).sum()
+            if n > 0:
+                report.warnings.append(
+                    f"{col}: {n:,} values above {hi} — investigate (may be data quality issue)."
+                )
+
+
+# ---------------------------------------------------------------------------
+# 5. Duplicate detection
+# ---------------------------------------------------------------------------
+
+def _check_duplicates(df: pd.DataFrame, report: ValidationReport) -> None:
+    key_cols = [c for c in ["loan_id", "snapshot_date"] if c in df.columns]
+    if len(key_cols) < 2:
+        return
+    n_dups = df.duplicated(subset=key_cols, keep=False).sum()
+    if n_dups > 0:
+        report.warnings.append(
+            f"{n_dups:,} duplicate (loan_id, snapshot_date) rows detected. "
+            "Keeping first occurrence."
+        )
+        df.drop_duplicates(subset=key_cols, keep="first", inplace=True)
+
+
+# ---------------------------------------------------------------------------
+# 6. Derived fields
+# ---------------------------------------------------------------------------
+
+def _compute_derived_fields(df: pd.DataFrame, report: ValidationReport) -> pd.DataFrame:
+    df = df.copy()
+
+    # is_active_loan
+    if "loan_status" in df.columns:
+        df["is_active_loan"] = ~df["loan_status"].str.lower().str.strip().isin(
+            ACTIVE_LOAN_STATUSES_CLOSED
+        )
+        # Also mark as inactive if POS is 0 or negative
+        if "principal_outstanding" in df.columns:
+            pos = pd.to_numeric(df["principal_outstanding"], errors="coerce").fillna(0)
+            df["is_active_loan"] = df["is_active_loan"] & (pos > 0)
+    else:
+        df["is_active_loan"] = True
+        report.warnings.append("loan_status not found; all loans assumed active.")
+
+    # dpd_bucket
+    if "dpd" in df.columns:
+        dpd_num = pd.to_numeric(df["dpd"], errors="coerce").fillna(0).astype(int)
+        df["dpd_bucket"] = dpd_num.map(dpd_to_bucket)
+    else:
+        df["dpd_bucket"] = "Current (0 DPD)"
+        report.warnings.append("dpd not found; all loans assigned 'Current (0 DPD)' bucket.")
+
+    # remaining_tenor_months
+    if "maturity_date" in df.columns and "snapshot_date" in df.columns:
+        delta_days = (
+            pd.to_datetime(df["maturity_date"]) - pd.to_datetime(df["snapshot_date"])
+        ).dt.days
+        df["remaining_tenor_months"] = (delta_days / 30.44).clip(lower=0).round(1)
+    else:
+        df["remaining_tenor_months"] = 0.0
+        report.warnings.append("maturity_date or snapshot_date missing; remaining_tenor_months set to 0.")
+
+    # cohort_month  (Period YYYY-MM)
+    if "disbursement_date" in df.columns:
+        df["cohort_month"] = pd.to_datetime(df["disbursement_date"]).dt.to_period("M").astype(str)
+    else:
+        df["cohort_month"] = None
+        report.warnings.append("disbursement_date missing; cohort_month cannot be derived.")
+
+    report.info.append("Derived fields computed: is_active_loan, dpd_bucket, remaining_tenor_months, cohort_month.")
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 7. Referential integrity
+# ---------------------------------------------------------------------------
+
+def _check_referential_integrity(
+    loan_df: pd.DataFrame,
+    other_df: pd.DataFrame,
+    other_name: str,
+    report: ValidationReport,
+) -> None:
+    if "loan_id" not in loan_df.columns or "loan_id" not in other_df.columns:
+        return
+    loan_ids = set(loan_df["loan_id"].dropna().unique())
+    other_ids = set(other_df["loan_id"].dropna().unique())
+    orphans = other_ids - loan_ids
+    if orphans:
+        report.warnings.append(
+            f"{other_name}: {len(orphans):,} loan_ids not found in loan master table "
+            f"(e.g. {list(orphans)[:3]}). These rows will be excluded from metrics."
+        )
+
+
+def _check_temporal_consistency(
+    loan_df: pd.DataFrame,
+    coll_df: pd.DataFrame,
+    report: ValidationReport,
+) -> None:
+    """Check actual_payment_date ≥ disbursement_date for matched loans."""
+    if "actual_payment_date" not in coll_df.columns or "disbursement_date" not in loan_df.columns:
+        return
+    merged = coll_df[["loan_id", "actual_payment_date"]].merge(
+        loan_df[["loan_id", "disbursement_date"]].drop_duplicates("loan_id"),
+        on="loan_id",
+        how="left",
+    )
+    bad = (
+        pd.to_datetime(merged["actual_payment_date"]) <
+        pd.to_datetime(merged["disbursement_date"])
+    ).sum()
+    if bad > 0:
+        report.warnings.append(
+            f"{bad:,} collection records have actual_payment_date before disbursement_date."
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. Derived: amount_collected
+# ---------------------------------------------------------------------------
+
+def _compute_amount_collected(df: pd.DataFrame, report: ValidationReport) -> pd.DataFrame:
+    df = df.copy()
+    has_amount = "amount_collected" in df.columns and not df["amount_collected"].isna().all()
+    has_components = (
+        "principal_collected" in df.columns and
+        "interest_collected" in df.columns
+    )
+    if not has_amount and has_components:
+        df["amount_collected"] = (
+            pd.to_numeric(df["principal_collected"], errors="coerce").fillna(0)
+            + pd.to_numeric(df["interest_collected"], errors="coerce").fillna(0)
+        )
+        report.info.append(
+            "amount_collected derived as principal_collected + interest_collected."
+        )
+    elif not has_amount and not has_components:
+        report.warnings.append(
+            "Neither amount_collected nor (principal_collected + interest_collected) "
+            "found in collections table. Collection efficiency metrics will be impaired."
+        )
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 9. Derived: interest_outstanding
+# ---------------------------------------------------------------------------
+
+def _compute_interest_outstanding(
+    loan_df: pd.DataFrame,
+    sched_df: pd.DataFrame | None,
+    coll_df: pd.DataFrame | None,
+    report: ValidationReport,
+) -> pd.DataFrame:
+    """
+    ASSUMPTION: interest_outstanding = scheduled_interest_cumulative - interest_collected_cumulative.
+    Documented in README.md and shown as a warning in the UI.
+    This computation is done point-in-time for each snapshot_date.
+    """
+    loan_df = loan_df.copy()
+    
+    # We need snapshot_date to do point-in-time logic
+    if "snapshot_date" not in loan_df.columns:
+        loan_df["interest_outstanding"] = 0.0
+        report.warnings.append(
+            "Could not derive interest_outstanding properly because snapshot_date is missing. "
+            "Interest Outstanding KPI will show 0."
+        )
+        return loan_df
+
+    has_sched = sched_df is not None and "scheduled_interest_cumulative" in sched_df.columns and "due_date" in sched_df.columns
+    has_coll = coll_df is not None and "interest_collected" in coll_df.columns and "actual_payment_date" in coll_df.columns
+
+    if has_sched and has_coll:
+        import duckdb
+        query = """
+            SELECT 
+                l.*,
+                GREATEST(0.0, COALESCE(s.sched_int, 0.0) - COALESCE(c.coll_int, 0.0)) AS computed_interest_outstanding
+            FROM loan_df l
+            LEFT JOIN LATERAL (
+                SELECT MAX(scheduled_interest_cumulative) AS sched_int
+                FROM sched_df
+                WHERE loan_id = l.loan_id AND due_date <= l.snapshot_date
+            ) s ON true
+            LEFT JOIN LATERAL (
+                SELECT SUM(interest_collected) AS coll_int
+                FROM coll_df
+                WHERE loan_id = l.loan_id AND actual_payment_date <= l.snapshot_date
+            ) c ON true
+        """
+        # Execute using DuckDB which can read the pandas DataFrames from local variables
+        res_df = duckdb.query(query).df()
+        loan_df["interest_outstanding"] = res_df["computed_interest_outstanding"].fillna(0.0)
+        
+        report.warnings.append(
+            "⚠️  ASSUMPTION: interest_outstanding derived point-in-time as "
+            "(MAX scheduled_interest_cumulative <= snapshot) - (SUM interest_collected <= snapshot). "
+            "Documented in README.md."
+        )
+    else:
+        loan_df["interest_outstanding"] = 0.0
+        report.warnings.append(
+            "Could not derive interest_outstanding (missing schedule/collection data or required date columns). "
+            "Interest Outstanding KPI will show 0."
+        )
+
+    return loan_df
