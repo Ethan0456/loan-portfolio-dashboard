@@ -1,0 +1,640 @@
+"""
+Metric Engine — pure deterministic functions for all 17 metrics.
+
+All functions accept a DuckDB connection (with loans_clean, collections_clean,
+schedule_clean tables registered) plus optional filter kwargs
+(product_type, region, city) and return typed dicts from canonical/metrics.py.
+
+Units: INR Crore = INR / 1e7
+"""
+
+from __future__ import annotations
+
+import duckdb
+import pandas as pd
+from typing import Optional
+
+from canonical.model import DPD_BUCKET_ORDER
+from canonical.metrics import (
+    PortfolioSummary,
+    POSByDPDBucket,
+    CollectionsTimeSeries,
+    CollectionsByDPDBucket,
+    TransitionMatrix,
+    CohortRepaymentRate,
+)
+
+_CR = 1e7   # INR → Crore divisor
+
+
+# ---------------------------------------------------------------------------
+# Filter helper
+# ---------------------------------------------------------------------------
+
+def _filter_clause(
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+    table_alias: str = "",
+) -> str:
+    """Build a SQL WHERE clause fragment for the optional global filters."""
+    prefix = f"{table_alias}." if table_alias else ""
+    parts = []
+    if product_type:
+        parts.append(f"{prefix}product_type = '{product_type}'")
+    if region:
+        parts.append(f"{prefix}region = '{region}'")
+    if city:
+        parts.append(f"{prefix}city = '{city}'")
+    return ("AND " + " AND ".join(parts)) if parts else ""
+
+
+def _latest_snapshot(con: duckdb.DuckDBPyConnection) -> str:
+    return con.execute(
+        "SELECT MAX(snapshot_date)::DATE::VARCHAR FROM loans_clean"
+    ).fetchone()[0]
+
+
+def _prior_snapshot(con: duckdb.DuckDBPyConnection, latest: str) -> str | None:
+    row = con.execute(
+        "SELECT MAX(snapshot_date)::DATE::VARCHAR FROM loans_clean "
+        f"WHERE snapshot_date::DATE < '{latest}'::DATE"
+    ).fetchone()
+    return row[0] if row else None
+
+
+# ---------------------------------------------------------------------------
+# Metric 1 — Portfolio Summary (5 KPIs + MoM deltas)
+# ---------------------------------------------------------------------------
+
+def metric_1_portfolio_summary(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> PortfolioSummary:
+    latest = _latest_snapshot(con)
+    filt = _filter_clause(product_type, region, city)
+
+    def _kpis(snap: str) -> dict:
+        sql = f"""
+            SELECT
+                SUM(principal_outstanding)  / {_CR}   AS pos_cr,
+                SUM(interest_outstanding)   / {_CR}   AS interest_cr,
+                COUNT(DISTINCT loan_id)                AS n_loans,
+                SUM(annual_interest_rate * principal_outstanding)
+                    / NULLIF(SUM(principal_outstanding), 0)  AS warate,
+                SUM(remaining_tenor_months * principal_outstanding)
+                    / NULLIF(SUM(principal_outstanding), 0)  AS watenor
+            FROM loans_clean
+            WHERE is_active_loan = TRUE
+              AND snapshot_date::DATE = '{snap}'::DATE
+              {filt}
+        """
+        row = con.execute(sql).fetchone()
+        return {
+            "pos_cr":      round(row[0] or 0, 2),
+            "interest_cr": round(row[1] or 0, 2),
+            "n_loans":     int(row[2] or 0),
+            "warate":      round(row[3] or 0, 2),
+            "watenor":     round(row[4] or 0, 1),
+        }
+
+    cur = _kpis(latest)
+    prior_snap = _prior_snapshot(con, latest)
+    prv = _kpis(prior_snap) if prior_snap else None
+
+    def _delta_abs(key): return round(cur[key] - prv[key], 2) if prv else None
+    def _delta_pct(key): return round((cur[key] - prv[key]) / prv[key] * 100, 1) if prv and prv[key] else None
+
+    return PortfolioSummary(
+        snapshot_date=latest,
+        principal_outstanding_cr=cur["pos_cr"],
+        interest_outstanding_cr=cur["interest_cr"],
+        n_active_loans=cur["n_loans"],
+        weighted_avg_interest_rate_pct=cur["warate"],
+        weighted_avg_tenor_months=cur["watenor"],
+        pos_mom_abs=_delta_abs("pos_cr"),
+        pos_mom_pct=_delta_pct("pos_cr"),
+        interest_os_mom_abs=_delta_abs("interest_cr"),
+        interest_os_mom_pct=_delta_pct("interest_cr"),
+        n_loans_mom_abs=(cur["n_loans"] - prv["n_loans"]) if prv else None,
+        n_loans_mom_pct=_delta_pct("n_loans"),
+        warate_mom_abs=_delta_abs("warate"),
+        watenor_mom_abs=_delta_abs("watenor"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metric 2 — POS by DPD Bucket
+# ---------------------------------------------------------------------------
+
+def metric_2_pos_by_dpd(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> POSByDPDBucket:
+    latest = _latest_snapshot(con)
+    filt = _filter_clause(product_type, region, city)
+
+    sql = f"""
+        SELECT dpd_bucket, SUM(principal_outstanding) / {_CR} AS pos_cr
+        FROM loans_clean
+        WHERE is_active_loan = TRUE AND snapshot_date::DATE = '{latest}'::DATE {filt}
+        GROUP BY dpd_bucket
+    """
+    df = con.execute(sql).df()
+    bucket_map = dict(zip(df["dpd_bucket"], df["pos_cr"]))
+    pos_cr = [round(bucket_map.get(b, 0.0), 2) for b in DPD_BUCKET_ORDER]
+    total = sum(pos_cr) or 1
+    pos_pct = [round(v / total * 100, 2) for v in pos_cr]
+
+    return POSByDPDBucket(
+        snapshot_date=latest,
+        buckets=DPD_BUCKET_ORDER,
+        pos_cr=pos_cr,
+        pos_pct=pos_pct,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metric 3 — Collections Efficiency Time Series
+# ---------------------------------------------------------------------------
+
+def metric_3_collections_ts(
+    con: duckdb.DuckDBPyConnection,
+    granularity: str = "monthly",   # "monthly" | "quarterly"
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> CollectionsTimeSeries:
+    loan_filt = _filter_clause(product_type, region, city, table_alias="l")
+
+    # Check which tables are available
+    tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    has_schedule = "schedule_clean" in tables
+    has_collections = "collections_clean" in tables
+
+    if granularity == "quarterly":
+        period_expr = "DATE_TRUNC('quarter', due_date)::VARCHAR"
+        coll_period_expr = "DATE_TRUNC('quarter', actual_payment_date)::VARCHAR"
+    else:
+        period_expr = "DATE_TRUNC('month', due_date)::VARCHAR"
+        coll_period_expr = "DATE_TRUNC('month', actual_payment_date)::VARCHAR"
+
+    # EMI due by period
+    emi_df = pd.DataFrame(columns=["period", "emi_due_cr"])
+    if has_schedule:
+        sql_emi = f"""
+            WITH loan_master AS (
+                SELECT loan_id, MAX(product_type) AS product_type, MAX(region) AS region, MAX(city) AS city, MAX(CAST(is_active_loan AS INT)) AS is_active
+                FROM loans_clean
+                GROUP BY loan_id
+            )
+            SELECT {period_expr} AS period,
+                   SUM(s.emi_due) / {_CR} AS emi_due_cr
+            FROM schedule_clean s
+            JOIN loan_master l ON s.loan_id = l.loan_id
+            WHERE l.is_active = 1 {loan_filt}
+              AND s.due_date IS NOT NULL
+            GROUP BY 1 ORDER BY 1
+        """
+        emi_df = con.execute(sql_emi).df()
+
+    # Amount collected by period
+    coll_df = pd.DataFrame(columns=["period", "amount_collected_cr"])
+    if has_collections:
+        sql_coll = f"""
+            WITH loan_master AS (
+                SELECT loan_id, MAX(product_type) AS product_type, MAX(region) AS region, MAX(city) AS city, MAX(CAST(is_active_loan AS INT)) AS is_active
+                FROM loans_clean
+                GROUP BY loan_id
+            )
+            SELECT {coll_period_expr} AS period,
+                   SUM(c.amount_collected) / {_CR} AS amount_collected_cr
+            FROM collections_clean c
+            JOIN loan_master l ON c.loan_id = l.loan_id
+            WHERE l.is_active = 1 {loan_filt}
+              AND c.actual_payment_date IS NOT NULL
+            GROUP BY 1 ORDER BY 1
+        """
+        coll_df = con.execute(sql_coll).df()
+
+    # Merge on period
+    merged = pd.merge(emi_df, coll_df, on="period", how="outer").fillna(0).sort_values("period")
+    merged["efficiency_pct"] = (
+        merged["amount_collected_cr"] / merged["emi_due_cr"].replace(0, float("nan")) * 100
+    ).round(1).fillna(0)
+
+    return CollectionsTimeSeries(
+        periods=merged["period"].tolist(),
+        emi_due_cr=merged["emi_due_cr"].round(2).tolist(),
+        amount_collected_cr=merged["amount_collected_cr"].round(2).tolist(),
+        efficiency_rate_pct=merged["efficiency_pct"].tolist(),
+        granularity=granularity,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metric 4 — Collections Efficiency by DPD Bucket
+# ---------------------------------------------------------------------------
+
+def metric_4_collections_by_dpd(
+    con: duckdb.DuckDBPyConnection,
+    selected_month: str,            # e.g. "2023-04"
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> CollectionsByDPDBucket:
+    # prior month-end snapshot for starting DPD bucket
+    sql_prior = f"""
+        SELECT MAX(snapshot_date)::DATE::VARCHAR FROM loans_clean
+        WHERE snapshot_date::DATE < DATE_TRUNC('month', '{selected_month}-01'::DATE)
+    """
+    prior_snap = con.execute(sql_prior).fetchone()[0]
+
+    loan_filt = _filter_clause(product_type, region, city, table_alias="l_prior")
+    tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    has_schedule = "schedule_clean" in tables
+    has_collections = "collections_clean" in tables
+
+    if not prior_snap or not has_schedule or not has_collections:
+        return CollectionsByDPDBucket(
+            selected_month=selected_month,
+            buckets=DPD_BUCKET_ORDER,
+            efficiency_rate_pct=[0.0] * 5,
+        )
+
+    sql = f"""
+        WITH starting_bucket AS (
+            SELECT loan_id, dpd_bucket AS start_bucket
+            FROM loans_clean
+            WHERE snapshot_date::DATE = '{prior_snap}'::DATE
+        ),
+        emi AS (
+            SELECT s.loan_id, SUM(s.emi_due) AS emi_due
+            FROM schedule_clean s
+            WHERE DATE_TRUNC('month', s.due_date) = DATE_TRUNC('month', '{selected_month}-01'::DATE)
+            GROUP BY s.loan_id
+        ),
+        coll AS (
+            SELECT c.loan_id, SUM(c.amount_collected) AS collected
+            FROM collections_clean c
+            WHERE DATE_TRUNC('month', c.actual_payment_date) = DATE_TRUNC('month', '{selected_month}-01'::DATE)
+            GROUP BY c.loan_id
+        )
+        SELECT sb.start_bucket,
+               SUM(COALESCE(e.emi_due, 0))  AS total_emi,
+               SUM(COALESCE(c.collected, 0)) AS total_collected
+        FROM starting_bucket sb
+        JOIN loans_clean l_prior ON sb.loan_id = l_prior.loan_id
+          AND l_prior.snapshot_date::DATE = '{prior_snap}'::DATE
+        LEFT JOIN emi  e ON sb.loan_id = e.loan_id
+        LEFT JOIN coll c ON sb.loan_id = c.loan_id
+        WHERE 1=1 {loan_filt}
+        GROUP BY sb.start_bucket
+    """
+    df = con.execute(sql).df()
+    bucket_map = {}
+    for _, row in df.iterrows():
+        eff = (row["total_collected"] / row["total_emi"] * 100) if row["total_emi"] > 0 else 0.0
+        bucket_map[row["start_bucket"]] = round(eff, 1)
+
+    return CollectionsByDPDBucket(
+        selected_month=selected_month,
+        buckets=DPD_BUCKET_ORDER,
+        efficiency_rate_pct=[bucket_map.get(b, 0.0) for b in DPD_BUCKET_ORDER],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Transition Matrix helpers (shared by M5–M8)
+# ---------------------------------------------------------------------------
+
+def _build_transition_df(
+    con: duckdb.DuckDBPyConnection,
+    start_snap: str,
+    end_snap: str,
+    filter_clause: str = "",
+) -> pd.DataFrame:
+    """Return a DataFrame with (loan_id, start_bucket, end_bucket, start_pos)."""
+    sql = f"""
+        SELECT
+            s.loan_id,
+            s.dpd_bucket      AS start_bucket,
+            e.dpd_bucket      AS end_bucket,
+            s.principal_outstanding AS start_pos
+        FROM loans_clean s
+        JOIN loans_clean e ON s.loan_id = e.loan_id
+        WHERE s.snapshot_date::DATE = '{start_snap}'::DATE
+          AND e.snapshot_date::DATE = '{end_snap}'::DATE
+          AND s.is_active_loan = TRUE
+          {filter_clause}
+    """
+    return con.execute(sql).df()
+
+
+def _pivot_matrix(
+    df: pd.DataFrame,
+    value_col: str,
+    agg: str = "sum",
+) -> pd.DataFrame:
+    """Pivot transition df to 5×5; fill missing buckets with 0."""
+    if df.empty:
+        zero = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+        return zero
+    piv = df.pivot_table(
+        index="start_bucket", columns="end_bucket",
+        values=value_col, aggfunc=agg, fill_value=0,
+    )
+    # Ensure all 5 buckets present
+    piv = piv.reindex(index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER, fill_value=0)
+    return piv
+
+
+def _matrix_to_result(
+    piv: pd.DataFrame,
+    start_label: str,
+    end_label: str,
+    matrix_type: str,
+    window_type: str,
+    averaging_window_months: int | None = None,
+) -> TransitionMatrix:
+    matrix = [[round(float(v), 2) for v in row] for row in piv.values]
+    row_totals = [round(float(sum(row)), 2) for row in piv.values]
+    col_totals = [round(float(piv[b].sum()), 2) for b in DPD_BUCKET_ORDER]
+    return TransitionMatrix(
+        start_label=start_label,
+        end_label=end_label,
+        buckets=DPD_BUCKET_ORDER,
+        matrix=matrix,
+        row_totals=row_totals,
+        col_totals=col_totals,
+        matrix_type=matrix_type,
+        window_type=window_type,
+        averaging_window_months=averaging_window_months,
+    )
+
+
+def _get_ordered_snapshots(con: duckdb.DuckDBPyConnection) -> list[str]:
+    rows = con.execute(
+        "SELECT DISTINCT snapshot_date::VARCHAR FROM loans_clean ORDER BY 1"
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Metric 5 — POS Transition Matrix (INR Crore)
+# Metric 6 — POS Transition Matrix (%)
+# Metric 7 — Loan Count Transition Matrix (count)
+# Metric 8 — Loan Count Transition Matrix (%)
+# ---------------------------------------------------------------------------
+
+def _single_transition_matrices(
+    con: duckdb.DuckDBPyConnection,
+    start_snap: str,
+    end_snap: str,
+    filt: str = "",
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Returns (pos_inr, pos_pct, count, count_pct) pivot DataFrames."""
+    df = _build_transition_df(con, start_snap, end_snap, filt)
+
+    # M5: POS INR
+    df["start_pos_cr"] = df["start_pos"] / _CR
+    pos_piv = _pivot_matrix(df, "start_pos_cr", agg="sum")
+
+    # M6: POS %
+    pos_pct_piv = pos_piv.div(pos_piv.sum(axis=1).replace(0, float("nan")), axis=0).fillna(0) * 100
+
+    # M7: count
+    df["_cnt"] = 1
+    cnt_piv = _pivot_matrix(df, "_cnt", agg="count")
+
+    # M8: count %
+    cnt_pct_piv = cnt_piv.div(cnt_piv.sum(axis=1).replace(0, float("nan")), axis=0).fillna(0) * 100
+
+    return pos_piv, pos_pct_piv, cnt_piv, cnt_pct_piv
+
+
+def _compute_transition_matrices(
+    con: duckdb.DuckDBPyConnection,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int = 1,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> tuple[TransitionMatrix, TransitionMatrix, TransitionMatrix, TransitionMatrix]:
+    """
+    Computes M5, M6, M7, M8 for a given window_type and end snapshot.
+    window_type: "monthly" | "quarterly" | "n_month_avg"
+    """
+    filt = _filter_clause(product_type, region, city)
+    snaps = _get_ordered_snapshots(con)
+
+    if len(snaps) < 2:
+        empty = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+        args = dict(start_label="N/A", end_label="N/A",
+                    window_type=window_type, averaging_window_months=averaging_window_months)
+        return (
+            _matrix_to_result(empty, **args, matrix_type="pos_inr"),
+            _matrix_to_result(empty, **args, matrix_type="pos_pct"),
+            _matrix_to_result(empty, **args, matrix_type="count"),
+            _matrix_to_result(empty, **args, matrix_type="count_pct"),
+        )
+
+    if window_type == "quarterly":
+        # Find prior quarter-end
+        end_dt = pd.Timestamp(selected_end)
+        start_dt = end_dt - pd.DateOffset(months=3)
+        start_snap = min(snaps, key=lambda s: abs((pd.Timestamp(s) - start_dt).days))
+        pairs = [(start_snap, selected_end)]
+
+    elif window_type == "n_month_avg":
+        # Build N consecutive monthly pairs ending at selected_end
+        end_idx = snaps.index(selected_end) if selected_end in snaps else len(snaps) - 1
+        pairs = []
+        for i in range(averaging_window_months):
+            e_idx = end_idx - i
+            s_idx = e_idx - 1
+            if s_idx < 0:
+                break
+            pairs.append((snaps[s_idx], snaps[e_idx]))
+
+    else:  # monthly
+        end_idx = snaps.index(selected_end) if selected_end in snaps else len(snaps) - 1
+        s_idx = max(0, end_idx - 1)
+        pairs = [(snaps[s_idx], selected_end)]
+
+    # Accumulate matrices over pairs
+    n = len(pairs)
+    pos_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+    pct_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+    cnt_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+    cpct_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+
+    for start, end in pairs:
+        p5, p6, p7, p8 = _single_transition_matrices(con, start, end, filt)
+        pos_sum  += p5
+        pct_sum  += p6
+        cnt_sum  += p7
+        cpct_sum += p8
+
+    if n > 1:
+        pos_sum  /= n
+        pct_sum  /= n
+        cnt_sum  /= n
+        cpct_sum /= n
+
+    start_label = pairs[-1][0]
+    end_label   = pairs[0][1]
+    args = dict(start_label=start_label, end_label=end_label,
+                window_type=window_type, averaging_window_months=averaging_window_months)
+
+    return (
+        _matrix_to_result(pos_sum,  **args, matrix_type="pos_inr"),
+        _matrix_to_result(pct_sum,  **args, matrix_type="pos_pct"),
+        _matrix_to_result(cnt_sum,  **args, matrix_type="count"),
+        _matrix_to_result(cpct_sum, **args, matrix_type="count_pct"),
+    )
+
+
+def metric_5_to_8_transition(
+    con: duckdb.DuckDBPyConnection,
+    window_type: str = "monthly",
+    selected_end: str | None = None,
+    averaging_window_months: int = 1,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> tuple[TransitionMatrix, TransitionMatrix, TransitionMatrix, TransitionMatrix]:
+    if not selected_end:
+        selected_end = _latest_snapshot(con)
+    return _compute_transition_matrices(
+        con, window_type, selected_end, averaging_window_months,
+        product_type, region, city,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metric 9 — Principal Repayment Rate by Cohort
+# ---------------------------------------------------------------------------
+
+def metric_9_cohort_repayment(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+    has_schedule: bool = False,
+) -> CohortRepaymentRate:
+    filt = _filter_clause(product_type, region, city)
+    tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    has_coll = "collections_clean" in tables
+
+    # 9.1 — Total disbursed by cohort
+    sql_disb = f"""
+        WITH loan_master AS (
+            SELECT loan_id, MAX(cohort_month) AS cohort_month, MAX(principal_disbursed) AS principal_disbursed
+            FROM loans_clean
+            WHERE cohort_month IS NOT NULL {filt}
+            GROUP BY loan_id
+        )
+        SELECT cohort_month, SUM(principal_disbursed) AS total_disbursed
+        FROM loan_master
+        GROUP BY cohort_month ORDER BY cohort_month
+    """
+    disb_df = con.execute(sql_disb).df()
+
+    if disb_df.empty or not has_coll:
+        return CohortRepaymentRate(
+            cohorts=[], mob_axis=[], repayment_rates={},
+            target_curve=None, has_target_curve=False,
+        )
+
+    # 9.2 — Cumulative principal collected by cohort + MOB
+    sql_coll = f"""
+        WITH loan_master AS (
+            SELECT loan_id, MAX(cohort_month) AS cohort_month
+            FROM loans_clean
+            WHERE cohort_month IS NOT NULL {filt}
+            GROUP BY loan_id
+        )
+        SELECT
+            l.cohort_month,
+            DATE_DIFF('month',
+                STRPTIME(l.cohort_month, '%Y-%m'),
+                DATE_TRUNC('month', c.actual_payment_date)
+            ) AS mob,
+            SUM(c.principal_collected) AS principal_collected
+        FROM collections_clean c
+        JOIN loan_master l ON c.loan_id = l.loan_id
+        WHERE c.actual_payment_date IS NOT NULL
+        GROUP BY l.cohort_month, mob
+        ORDER BY l.cohort_month, mob
+    """
+    coll_df = con.execute(sql_coll).df()
+
+    # Merge disbursed totals
+    merged = coll_df.merge(disb_df, on="cohort_month", how="left")
+
+    # Cumulative sum per cohort
+    merged = merged.sort_values(["cohort_month", "mob"])
+    merged["cumulative_collected"] = merged.groupby("cohort_month")["principal_collected"].cumsum()
+    merged["repayment_rate"] = (
+        merged["cumulative_collected"] / merged["total_disbursed"] * 100
+    ).round(2)
+
+    cohorts = sorted(merged["cohort_month"].unique().tolist())
+    max_mob = int(merged["mob"].max()) if not merged.empty else 0
+    mob_axis = list(range(0, max_mob + 1))
+
+    repayment_rates: dict[str, list[float]] = {}
+    for cohort in cohorts:
+        c_df = merged[merged["cohort_month"] == cohort].set_index("mob")
+        rates = []
+        for m in mob_axis:
+            if m in c_df.index:
+                rates.append(round(float(c_df.loc[m, "repayment_rate"]), 2))
+            elif m == 0:
+                rates.append(0.0)
+            else:
+                rates.append(None)   # type: ignore[arg-type]
+        repayment_rates[cohort] = rates
+
+    # 9.3 — Target curve (medium dataset: from schedule_clean)
+    target_curve = None
+    if has_schedule and "schedule_clean" in tables:
+        sql_target = f"""
+            WITH loan_master AS (
+                SELECT loan_id, MAX(cohort_month) AS cohort_month, MAX(principal_disbursed) AS principal_disbursed
+                FROM loans_clean
+                WHERE cohort_month IS NOT NULL {filt}
+                GROUP BY loan_id
+            )
+            SELECT
+                DATE_DIFF('month',
+                    STRPTIME(l.cohort_month, '%Y-%m'),
+                    DATE_TRUNC('month', s.due_date)
+                ) AS mob,
+                SUM(s.scheduled_principal) / NULLIF((SELECT SUM(principal_disbursed) FROM loan_master), 0) * 100
+                    AS scheduled_rate
+            FROM schedule_clean s
+            JOIN loan_master l ON s.loan_id = l.loan_id
+            WHERE s.due_date IS NOT NULL
+            GROUP BY mob ORDER BY mob
+        """
+        try:
+            t_df = con.execute(sql_target).df()
+            t_map = dict(zip(t_df["mob"], t_df["scheduled_rate"].cumsum()))
+            target_curve = [round(float(t_map.get(m, 0)), 2) for m in mob_axis]
+        except Exception:
+            target_curve = None
+
+    return CohortRepaymentRate(
+        cohorts=cohorts,
+        mob_axis=mob_axis,
+        repayment_rates=repayment_rates,
+        target_curve=target_curve,
+        has_target_curve=target_curve is not None,
+    )
