@@ -123,14 +123,19 @@ def _build_system_prompt() -> str:
 
 def _build_initial_user_message(file_samples: list) -> str:
     """Build the first-pass user message with all file samples."""
+    file_list = ", ".join(s["file_name"] for s in file_samples)
     sections = []
     for s in file_samples:
-        sections.append(f"### {s['file_name']}\n\n{sample_to_prompt_str(s)}")
+        sections.append(f"### File: {s['file_name']}\n\n{sample_to_prompt_str(s)}")
+
+    data_block = "\n\n---\n\n".join(sections)
 
     return (
-        "Below are samples from the uploaded CSV files. "
-        "Map each column to a canonical field name as instructed.\n\n"
-        + "\n\n---\n\n".join(sections)
+        f"I have provided {len(file_samples)} CSV file(s) for you to analyse: {file_list}.\n"
+        "The full column names, data types, and sample rows are shown below.\n"
+        "Map every column to a canonical field name as instructed in the system prompt.\n\n"
+        + data_block
+        + "\n\nNow output the JSON mapping."
     )
 
 
@@ -246,7 +251,8 @@ async def run_mapping_loop(
     # Sample all CSV files upfront
     file_samples = [read_csv_sample(p, n=sample_n) for p in file_paths]
 
-    # Build the conversation history; we'll extend it on each retry
+    # History: SystemMessage sets the instructions; UserMessage carries the data.
+    # AutoGen converts SystemMessage to {"role": "system"} in the API request.
     system_prompt = _build_system_prompt()
     history = [
         SystemMessage(content=system_prompt, source="system"),
@@ -261,9 +267,11 @@ async def run_mapping_loop(
     for attempt in range(1, max_attempts + 1):
         attempts = attempt
 
-        # Call the model via AutoGen
         response = await client.create(history)
-        response_text: str = response.content
+
+        # CreateResult.content is Union[str, List[FunctionCall]]; grab plain text
+        raw_content = response.content
+        response_text: str = raw_content if isinstance(raw_content, str) else str(raw_content)
 
         # Parse JSON from the response
         try:
