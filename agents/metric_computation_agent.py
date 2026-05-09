@@ -57,8 +57,9 @@ def build_metric_computation_agent(
         "You are the Metric Computation Agent.\n"
         "Your role is to run the metric computation tool on the validated DuckDB tables.\n"
         "When requested, you must call the `compute_metrics` tool without any filters to compute the base metrics.\n"
-        "Return the resulting metrics JSON exactly as output by the tool.\n"
-        "If it succeeds, summarize that all metrics were computed successfully."
+        "The tool will automatically save the metrics to 'results/portfolio_metrics.json' and return a short summary.\n"
+        "Return this short summary to the group chat so the VisualizationAgent knows the task is complete.\n"
+        "Do NOT try to print or return the full JSON data."
     )
 
     agent = AssistantAgent(
@@ -131,6 +132,13 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             },
         }
         
-        return json.dumps(metrics_dict, indent=2)
+        out_json = json.dumps(metrics_dict, indent=2)
+        
+        from pathlib import Path
+        out_path = Path("results/portfolio_metrics.json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(out_json)
+        
+        return f"Metrics computed successfully and saved to results/portfolio_metrics.json.\n\nSummary of M1:\n{json.dumps(dict(m1), indent=2)}"
 
     return compute_metrics
