@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import math
 import re as _re
+import calendar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -110,10 +111,12 @@ _SAFE_GLOBALS: dict[str, Any] = {
         "isinstance": isinstance, "type": type, "zip": zip, "map": map,
         "filter": filter, "any": any, "all": all, "enumerate": enumerate,
         "None": None, "True": True, "False": False,
+        "__import__": __import__,
     },
     "pd": pd,
     "np": np,
     "math": math,
+    "calendar": calendar,
     "datetime": datetime,
     "date": date,
     "timedelta": timedelta,
