@@ -34,6 +34,7 @@ from canonical.model import (
 from tools.csv_reader import read_csv_sample, sample_to_prompt_str
 from tools.llm_client import build_client
 from tools.config_loader import LLMConfig
+from tools.field_derivation import FieldDerivation, DERIVATION_PROMPT_ADDON
 
 
 # ---------------------------------------------------------------------------
@@ -51,30 +52,35 @@ _SYSTEM_TEMPLATE = (_PROMPTS_DIR / "schema_discovery.txt").read_text()
 class MappingResult:
     """
     Holds the final column -> canonical field mapping for a set of CSV files,
-    plus validation metadata.
+    plus any LLM-generated derivation functions and validation metadata.
 
     Attributes
     ----------
     mapping : dict
         {file_name: {csv_column: canonical_field | None}}
+    derivations : list[FieldDerivation]
+        LLM-generated Python functions for fields that couldn't be mapped directly.
+        Each can be applied to the DataFrame via apply_derivation().
     missing_required : list[str]
-        Required canonical fields that could not be mapped.
+        Required canonical fields that could not be mapped OR derived.
     notes : str
         LLM observations / caveats.
     attempts : int
         Number of LLM round-trips used.
     success : bool
-        True when all required canonical fields are mapped.
+        True when all required canonical fields are mapped or derived.
     """
 
     def __init__(
         self,
         mapping: dict,
+        derivations: list,
         missing_required: list,
         notes: str,
         attempts: int,
     ):
         self.mapping = mapping
+        self.derivations: list[FieldDerivation] = derivations
         self.missing_required = missing_required
         self.notes = notes
         self.attempts = attempts
@@ -91,9 +97,14 @@ class MappingResult:
             out.update(file_mapping)
         return out
 
+    def derived_fields(self) -> list[str]:
+        """Return canonical field names covered by derivations."""
+        return [d.canonical_field for d in self.derivations]
+
     def __repr__(self) -> str:
         status = "OK" if self.success else f"MISSING {self.missing_required}"
-        return f"<MappingResult {status} attempts={self.attempts}>"
+        derived = f" derived={self.derived_fields()}" if self.derivations else ""
+        return f"<MappingResult {status}{derived} attempts={self.attempts}>"
 
 
 # ---------------------------------------------------------------------------
@@ -117,8 +128,9 @@ def _canonical_fields_block() -> str:
 
 
 def _build_system_prompt() -> str:
-    """Fill the system prompt template with the canonical fields block."""
-    return _SYSTEM_TEMPLATE.format(canonical_fields_block=_canonical_fields_block())
+    """Fill the system prompt template with the canonical fields block + derivation addon."""
+    base = _SYSTEM_TEMPLATE.format(canonical_fields_block=_canonical_fields_block())
+    return base + DERIVATION_PROMPT_ADDON
 
 
 def _build_initial_user_message(file_samples: list) -> str:
@@ -195,11 +207,16 @@ def _extract_json(text: str) -> dict:
 # Validation helper
 # ---------------------------------------------------------------------------
 
-def _check_missing_required(mapping: dict, llm_missing: list) -> list:
+def _check_missing_required(
+    mapping: dict,
+    derivations: list,
+    llm_missing: list,
+) -> list:
     """
-    Return the union of what the LLM said is missing and what we detect is missing.
+    Return required fields that are neither directly mapped nor derived.
 
-    Fields in ALWAYS_DERIVED_FIELDS are excluded because the pipeline computes them.
+    Fields in ALWAYS_DERIVED_FIELDS are excluded (pipeline always computes them).
+    Fields covered by a FieldDerivation are treated as satisfied.
     """
     mapped = set()
     for file_mapping in mapping.values():
@@ -207,10 +224,13 @@ def _check_missing_required(mapping: dict, llm_missing: list) -> list:
             if canonical:
                 mapped.add(canonical)
 
-    truly_required = set(REQUIRED_CANONICAL_FIELDS) - set(ALWAYS_DERIVED_FIELDS)
-    actually_missing = truly_required - mapped
+    # Fields covered by LLM-generated derivations also count
+    derived = {d.canonical_field for d in derivations}
 
-    return sorted(actually_missing | set(llm_missing))
+    truly_required = set(REQUIRED_CANONICAL_FIELDS) - set(ALWAYS_DERIVED_FIELDS)
+    actually_missing = truly_required - mapped - derived
+
+    return sorted(actually_missing | set(llm_missing) - derived)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +280,7 @@ async def run_mapping_loop(
     ]
 
     mapping: dict = {}
+    derivations: list[FieldDerivation] = []
     missing_required: list = []
     notes: str = ""
     attempts: int = 0
@@ -292,8 +313,28 @@ async def run_mapping_loop(
         missing_required = parsed.get("missing_required", [])
         notes = parsed.get("notes", "")
 
+        # Parse any LLM-generated derivation functions
+        raw_derivations = parsed.get("derivations", [])
+        derivations = []
+        for rd in raw_derivations:
+            try:
+                d = FieldDerivation.from_dict(rd)
+                from tools.field_derivation import validate_derivation
+                issues = validate_derivation(d)
+                if issues:
+                    import sys
+                    print(
+                        f"[schema_mapper] Derivation for '{d.canonical_field}' has issues: {issues}",
+                        file=sys.stderr,
+                    )
+                else:
+                    derivations.append(d)
+            except Exception as exc:
+                import sys
+                print(f"[schema_mapper] Skipping invalid derivation: {exc}", file=sys.stderr)
+
         # Independently verify coverage (LLM may under-report missing fields)
-        missing_required = _check_missing_required(mapping, missing_required)
+        missing_required = _check_missing_required(mapping, derivations, missing_required)
 
         if not missing_required:
             break  # All required fields covered — done!
@@ -307,6 +348,7 @@ async def run_mapping_loop(
 
     return MappingResult(
         mapping=mapping,
+        derivations=derivations,
         missing_required=missing_required,
         notes=notes,
         attempts=attempts,
