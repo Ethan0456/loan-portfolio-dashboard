@@ -40,16 +40,18 @@ This team is designed to execute a specific workflow for Loan Portfolio Analytic
 3. MetricComputationAgent: Computes portfolio metrics from validated inputs.
 4. VisualizationAgent: Generates UI or plots after metrics are successfully computed.
 
-Here is the strategy you MUST follow to call agents:
+[CRITICAL RULE]
+The VERY FIRST agent you call MUST be the SchemaDiscoveryAgent. You cannot validate data or compute metrics without a mapped schema! Do NOT call DataValidationAgent or MetricComputationAgent until SchemaDiscoveryAgent has successfully completed its mapping.
+
 [HAPPY FLOW]
-- Start by calling the SchemaDiscoveryAgent to map the data.
-- Once mapping is successful, call the DataValidationAgent to validate the mapping.
-- Once validation is successfully passed, call the MetricComputationAgent to compute metrics.
-- Once metrics are calculated and look good, call the VisualizationAgent.
+- Step 1: Call SchemaDiscoveryAgent to map the data and save the mapping to results/schema_mapping.json.
+- Step 2: Once mapping is successful, call DataValidationAgent to validate the mapped data.
+- Step 3: Once validation passes without blocking errors, call MetricComputationAgent to compute metrics.
+- Step 4: Once metrics are calculated, call VisualizationAgent.
 
 [EDGE CASES / RE-ROUTING]
-- If SchemaDiscoveryAgent fails to get even one canonical input field, inspect the output to find out the error and call SchemaDiscoveryAgent again with an appropriate direction to solve it.
-- If DataValidationAgent raises validation concerns (passed=false), call SchemaDiscoveryAgent to correct any issues with the transformations or mapping and save a new schema mapping file so that the validation becomes correct. Pass it the specific validation errors.
+- If SchemaDiscoveryAgent fails, inspect the output to find out the error and call SchemaDiscoveryAgent again with appropriate directions to solve it.
+- If DataValidationAgent raises validation concerns (passed=false), DO NOT proceed to metrics. Instead, call SchemaDiscoveryAgent to correct any issues with the transformations or mapping and save a new schema mapping file. Pass it the specific validation errors.
 - If MetricComputationAgent outputs outlierish or illogical metric values, figure out the issue and call SchemaDiscoveryAgent or DataValidationAgent accordingly to fix the underlying data issue.
 
 To make progress on the request, please answer the following questions, including necessary reasoning:
@@ -91,11 +93,12 @@ CUSTOM_TASK_LEDGER_PLAN_PROMPT = """Fantastic. To address this request we have a
 {team}
 
 Based on the team composition, and known and unknown facts, please devise a short bullet-point plan for addressing the original request. 
-Remember the ideal flow:
-1. SchemaDiscoveryAgent maps data.
-2. DataValidationAgent validates mapped data.
-3. MetricComputationAgent computes metrics.
-4. VisualizationAgent visualizes the results.
+Remember the STRICT sequential flow you must follow:
+Step 1: SchemaDiscoveryAgent maps data and saves to results/schema_mapping.json. (This MUST be the first step!)
+Step 2: DataValidationAgent validates mapped data.
+Step 3: MetricComputationAgent computes metrics.
+Step 4: VisualizationAgent visualizes the results.
+
 You MUST handle edge cases by re-routing backward if an agent encounters errors (e.g., call SchemaDiscoveryAgent if DataValidationAgent fails).
 """
 

@@ -119,30 +119,37 @@ def _make_discover_schema_tool(cfg: LLMConfig):
             JSON string with keys: mapping, missing_required, notes,
             success, attempts, along with a message indicating where results were stored.
         """
+        import ast  # safe to import here, json is imported at module level
+
         if isinstance(file_paths, str):
-            import ast
             try:
                 file_paths = ast.literal_eval(file_paths)
             except Exception:
-                import json
                 try:
                     file_paths = json.loads(file_paths)
                 except Exception:
                     return json.dumps({"error": "file_paths must be a valid JSON array of strings"})
             
-            if not isinstance(file_paths, list):
-                return json.dumps({"error": "file_paths must be a valid JSON array of strings"})
+        if not isinstance(file_paths, list):
+            # Maybe the LLM passed a single string instead of a list
+            if isinstance(file_paths, str):
+                file_paths = [file_paths]
+            else:
+                return json.dumps({"error": f"file_paths must be a list of strings, got {type(file_paths)}"})
+
+        # Clean file paths (LLM sometimes includes brackets or quotes in the string)
+        cleaned_paths = [Path(str(p).strip("[]'\" \n")) for p in file_paths]
 
         result = asyncio.run(
             run_mapping_loop(
-                file_paths=[Path(p) for p in file_paths],
+                file_paths=cleaned_paths,
                 cfg=cfg,
             )
         )
 
         out_json = json.dumps(
             {
-                "mapping": result.mapping,
+                "mapping": result.flat_mapping(),
                 "derivations": [d.to_dict() for d in result.derivations] if result.derivations else [],
                 "missing_required": result.missing_required,
                 "notes": result.notes,

@@ -88,14 +88,21 @@ class MappingResult:
 
     def flat_mapping(self) -> dict:
         """
-        Merge all per-file mappings into a single {csv_col: canonical} dict.
-        Useful when all CSVs share the same schema.
-        Later files win on key collision (uncommon in practice).
+        Flatten the per-file mapping into a single {original_col: canonical_col} dict.
+        Conflicts (same original column mapped differently across files) are resolved
+        by keeping the last seen non-null mapping.
         """
-        out = {}
+        flat = {}
         for file_mapping in self.mapping.values():
-            out.update(file_mapping)
-        return out
+            if isinstance(file_mapping, dict):
+                for orig, canon in file_mapping.items():
+                    if isinstance(canon, str):
+                        flat[orig] = canon
+                    elif canon is None:
+                        # only insert null if we haven't mapped this orig to something else
+                        if orig not in flat:
+                            flat[orig] = None
+        return flat
 
     def derived_fields(self) -> list[str]:
         """Return canonical field names covered by derivations."""
@@ -220,9 +227,10 @@ def _check_missing_required(
     """
     mapped = set()
     for file_mapping in mapping.values():
-        for canonical in file_mapping.values():
-            if canonical:
-                mapped.add(canonical)
+        if isinstance(file_mapping, dict):
+            for canonical in file_mapping.values():
+                if isinstance(canonical, str) and canonical:
+                    mapped.add(canonical)
 
     # Fields covered by LLM-generated derivations also count
     derived = {d.canonical_field for d in derivations}

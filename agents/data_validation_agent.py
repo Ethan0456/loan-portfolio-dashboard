@@ -84,19 +84,27 @@ def _make_validate_data_tool(con: duckdb.DuckDBPyConnection):
         Returns:
             JSON string containing the validation report.
         """
+        import ast
+        import json
+        from pathlib import Path
+
         if isinstance(file_paths, str):
-            import ast
             try:
                 file_paths = ast.literal_eval(file_paths)
             except Exception:
-                import json
                 try:
                     file_paths = json.loads(file_paths)
                 except Exception:
                     pass
+
+        if not isinstance(file_paths, list):
+            if isinstance(file_paths, str):
+                file_paths = [file_paths]
+            else:
+                return json.dumps({"error": f"file_paths must be a list of strings, got {type(file_paths)}"})
+
+        cleaned_paths = [str(Path(str(p).strip("[]'\" \n"))) for p in file_paths]
         
-        from pathlib import Path
-        import json
         mapping_path = Path(schema_mapping_file)
         if not mapping_path.exists():
             return json.dumps({"error": f"Mapping file not found: {schema_mapping_file}"})
@@ -107,7 +115,7 @@ def _make_validate_data_tool(con: duckdb.DuckDBPyConnection):
         mapping = mapping_data.get("mapping", {})
         derivations = mapping_data.get("derivations", [])
 
-        table_registry = load_and_register(file_paths, mapping, con, derivations=derivations)
+        table_registry = load_and_register(cleaned_paths, mapping, con, derivations=derivations)
         report = run_validation(con, table_registry)
         return json.dumps(report.to_dict(), indent=2)
 
