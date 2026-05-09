@@ -1,0 +1,188 @@
+"""
+tools/llm_client.py  –  AutoGen client factory with usage tracking.
+
+Single entry point for instantiating an AutoGen chat-completion client
+from any LLMConfig preset.  Automatically records token usage and cost
+through tools/observability.py after every call.
+
+Usage
+-----
+    from tools.config_loader import get_config
+    from tools.llm_client import build_client
+
+    cfg    = get_config("openai-gpt-4o")          # or list_configs()[0]
+    client = build_client(cfg, agent="SchemaDiscovery")
+
+    # Use it exactly like a raw AutoGen client:
+    response = await client.create(messages)       # returns CreateResult
+    text = response.content                        # str
+
+Supported providers
+-------------------
+    openai    →  OpenAIChatCompletionClient   (also works for custom base_url endpoints)
+    anthropic →  AnthropicChatCompletionClient
+
+Token tracking
+--------------
+    Every call is automatically recorded in tools/observability via a thin
+    middleware wrapper.  No extra code needed at the call site.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Sequence
+
+from tools.config_loader import LLMConfig
+
+if TYPE_CHECKING:
+    from autogen_core.models import (
+        ChatCompletionClient,
+        LLMMessage,
+        CreateResult,
+        RequestUsage,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public factory
+# ---------------------------------------------------------------------------
+
+def build_client(cfg: LLMConfig, agent: str = "unknown") -> "ChatCompletionClient":
+    """
+    Build a tracked AutoGen chat-completion client from an LLMConfig preset.
+
+    Parameters
+    ----------
+    cfg : LLMConfig
+        A fully-resolved config from config_loader.get_config() or list_configs().
+    agent : str
+        Label used in observability records (e.g. "SchemaDiscovery").
+
+    Returns
+    -------
+    ChatCompletionClient
+        Wraps OpenAIChatCompletionClient or AnthropicChatCompletionClient.
+        Both expose the same async `.create(messages)` interface.
+        Token usage is recorded in tools/observability after each call.
+
+    Raises
+    ------
+    ValueError
+        If cfg.provider is not "openai" or "anthropic".
+    """
+    if cfg.provider == "openai":
+        base = _build_openai_client(cfg)
+    elif cfg.provider == "anthropic":
+        base = _build_anthropic_client(cfg)
+    else:
+        raise ValueError(
+            f"Unsupported provider '{cfg.provider}'. "
+            "Must be 'openai' or 'anthropic'."
+        )
+
+    return _TrackedClient(base, cfg=cfg, agent=agent)
+
+
+# ---------------------------------------------------------------------------
+# Provider-specific raw client builders
+# ---------------------------------------------------------------------------
+
+def _build_openai_client(cfg: LLMConfig) -> "ChatCompletionClient":
+    from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+    kwargs: dict = dict(model=cfg.model, api_key=cfg.api_key)
+    if cfg.base_url:
+        kwargs["base_url"] = cfg.base_url
+    if cfg.model_info:
+        kwargs["model_info"] = cfg.model_info
+
+    return OpenAIChatCompletionClient(**kwargs)
+
+
+def _build_anthropic_client(cfg: LLMConfig) -> "ChatCompletionClient":
+    from autogen_ext.models.anthropic import AnthropicChatCompletionClient
+
+    kwargs: dict = dict(model=cfg.model, api_key=cfg.api_key)
+    if cfg.base_url:
+        kwargs["base_url"] = cfg.base_url
+
+    return AnthropicChatCompletionClient(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Tracking middleware
+# ---------------------------------------------------------------------------
+
+class _TrackedClient:
+    """
+    Thin async wrapper around any AutoGen ChatCompletionClient.
+
+    Intercepts `.create()` calls, forwards them to the underlying client,
+    then records the response's token usage in tools/observability.
+
+    All other attributes (model_info, count_tokens, etc.) are delegated
+    transparently to the wrapped client so callers don't notice the wrapper.
+    """
+
+    def __init__(self, client: "ChatCompletionClient", cfg: LLMConfig, agent: str):
+        self._client = client
+        self._cfg = cfg
+        self._agent = agent
+
+    # ------------------------------------------------------------------
+    # Primary method — async create
+    # ------------------------------------------------------------------
+
+    async def create(
+        self,
+        messages: "Sequence[LLMMessage]",
+        *,
+        tools=(),
+        json_output=None,
+        extra_create_args=None,
+        cancellation_token=None,
+    ) -> "CreateResult":
+        import time
+        from tools.observability import record as obs_record
+
+        extra_create_args = extra_create_args or {}
+
+        t0 = time.perf_counter()
+        result = await self._client.create(
+            messages,
+            tools=tools,
+            json_output=json_output,
+            extra_create_args=extra_create_args,
+            cancellation_token=cancellation_token,
+        )
+        latency_ms = (time.perf_counter() - t0) * 1_000
+
+        # Extract token counts from the CreateResult
+        usage: "RequestUsage | None" = getattr(result, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+
+        obs_record(
+            agent=self._agent,
+            model=self._cfg.model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency_ms=latency_ms,
+            input_cost_per_mtok=self._cfg.cost.input_cost_per_mtok,
+            output_cost_per_mtok=self._cfg.cost.output_cost_per_mtok,
+        )
+
+        return result
+
+    # ------------------------------------------------------------------
+    # Delegate everything else to the wrapped client
+    # ------------------------------------------------------------------
+
+    def __getattr__(self, name: str):
+        return getattr(self._client, name)
+
+    def __repr__(self) -> str:
+        return (
+            f"<_TrackedClient agent={self._agent!r} "
+            f"model={self._cfg.model!r} provider={self._cfg.provider!r}>"
+        )

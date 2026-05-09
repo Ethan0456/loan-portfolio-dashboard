@@ -26,6 +26,7 @@ Each file schema:
 """
 
 from __future__ import annotations
+from autogen_core.models import ModelInfo
 
 import os
 import re
@@ -60,6 +61,7 @@ class LLMConfig:
     provider: str            # "anthropic" | "openai"
     model: str               # model identifier
     api_key: str             # resolved key (never empty if validation passes)
+    model_info: ModelInfo | None
     base_url: str | None     # None = use provider default
     cost: CostConfig = field(default_factory=CostConfig)
 
@@ -137,6 +139,8 @@ def _parse_preset(path: Path) -> LLMConfig:
         output_cost_per_mtok=float(cost_raw.get("output_cost_per_mtok", 0.0)),
     )
 
+    model_info = raw.get("model_info")
+
     return LLMConfig(
         file_name=stem,
         display_name=display_name,
@@ -145,6 +149,7 @@ def _parse_preset(path: Path) -> LLMConfig:
         api_key=api_key,
         base_url=base_url,
         cost=cost,
+        model_info=model_info,
     )
 
 
