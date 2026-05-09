@@ -128,13 +128,7 @@ with tab_tokens:
         
         if usage_data:
             df_usage = pd.DataFrame(usage_data)
-            # Reorder columns for readability if they exist
-            cols = ["timestamp", "agent", "model", "prompt_tokens", "completion_tokens"]
-            cols = [c for c in cols if c in df_usage.columns] + [c for c in df_usage.columns if c not in cols]
-            df_usage = df_usage[cols]
-            
-            st.dataframe(df_usage, use_container_width=True)
-            
+
             total_prompt = df_usage["prompt_tokens"].sum() if "prompt_tokens" in df_usage.columns else 0
             total_comp = df_usage["completion_tokens"].sum() if "completion_tokens" in df_usage.columns else 0
             
@@ -142,6 +136,14 @@ with tab_tokens:
             col1.metric("Total Prompt Tokens", f"{total_prompt:,}")
             col2.metric("Total Completion Tokens", f"{total_comp:,}")
             col3.metric("Total Tokens", f"{total_prompt + total_comp:,}")
+
+            st.space(size=10)
+            st.markdown("### Usage Table")
+            # Reorder columns for readability if they exist
+            cols = ["timestamp", "agent", "model", "prompt_tokens", "completion_tokens"]
+            cols = [c for c in cols if c in df_usage.columns] + [c for c in df_usage.columns if c not in cols]
+            df_usage = df_usage[cols]
+            st.dataframe(df_usage, use_container_width=True)
     else:
         st.info("No token usage logs found yet.")
 
