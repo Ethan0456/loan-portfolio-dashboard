@@ -1,0 +1,9 @@
+display_name: "OpenAI — gpt-4o"
+provider: openai
+model: gpt-4o
+api_key: ${OPENAI_API_KEY}      # set OPENAI_API_KEY in your shell or .env
+base_url: null                   # use OpenAI default (api.openai.com/v1)
+
+cost:
+  input_cost_per_mtok: 2.5
+  output_cost_per_mtok: 10.0

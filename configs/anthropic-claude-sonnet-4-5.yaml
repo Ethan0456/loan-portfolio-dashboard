@@ -1,0 +1,9 @@
+display_name: "Anthropic — claude-sonnet-4-5"
+provider: anthropic
+model: claude-sonnet-4-5
+api_key: ${ANTHROPIC_API_KEY}   # set ANTHROPIC_API_KEY in your shell or .env
+base_url: null                   # use Anthropic default (api.anthropic.com)
+
+cost:
+  input_cost_per_mtok: 3.0
+  output_cost_per_mtok: 15.0

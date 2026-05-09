@@ -1,0 +1,9 @@
+display_name: "Modal — zai-org/GLM-5.1-FP8"
+provider: openai                 # OpenAI-compatible endpoint
+model: zai-org/GLM-5.1-FP8
+api_key: ${MODAL_RESEARCH_TOKEN} # set MODAL_RESEARCH_TOKEN in your shell or .env
+base_url: https://api.us-west-2.modal.direct/v1
+
+cost:
+  input_cost_per_mtok: 0.0      # update if Modal publishes pricing
+  output_cost_per_mtok: 0.0
