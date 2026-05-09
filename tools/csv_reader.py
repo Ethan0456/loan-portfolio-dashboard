@@ -13,6 +13,8 @@ from typing import Optional
 import duckdb
 import pandas as pd
 
+from tools.field_derivation import FieldDerivation, apply_derivation
+
 
 # ---------------------------------------------------------------------------
 # Sampling (used by Schema Discovery Agent)
@@ -75,6 +77,7 @@ def load_and_register(
     con: duckdb.DuckDBPyConnection,
     table_prefix: str = "raw",
     chunksize: int = 200_000,
+    derivations: list[dict] | None = None,
 ) -> dict[str, str]:
     """
     Load each CSV (in chunks for large files), apply column renaming via `mapping`,
@@ -90,7 +93,20 @@ def load_and_register(
 
         chunks: list[pd.DataFrame] = []
         for chunk in pd.read_csv(path, chunksize=chunksize, low_memory=False):
+            # Apply complex Python derivations row-by-row on the RAW data first
+            if derivations:
+                for d_dict in derivations:
+                    try:
+                        derivation_obj = FieldDerivation.from_dict(d_dict)
+                        # Only apply if all required source columns are present in this chunk
+                        if all(c in chunk.columns for c in derivation_obj.source_columns):
+                            chunk[derivation_obj.canonical_field] = apply_derivation(derivation_obj, chunk)
+                    except Exception as e:
+                        print(f"Failed to apply derivation {d_dict.get('canonical_field')}: {e}")
+
+            # Apply basic renaming/dropping after derivations
             chunk = _apply_mapping(chunk, mapping)
+            
             chunks.append(chunk)
 
         df = pd.concat(chunks, ignore_index=True)

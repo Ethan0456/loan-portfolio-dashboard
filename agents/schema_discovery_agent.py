@@ -107,17 +107,31 @@ def _make_discover_schema_tool(cfg: LLMConfig):
     so that run_mapping_loop (which is async) can be invoked from sync code.
     """
 
-    def discover_schema(file_paths: list[str]) -> str:
+    def discover_schema(file_paths: list[str] | str) -> str:
         """
         Map CSV columns to canonical field names.
 
         Args:
-            file_paths: Absolute paths to the uploaded CSV files.
+            file_paths: Absolute paths to the uploaded CSV files. Must be a list of strings.
 
         Returns:
             JSON string with keys: mapping, missing_required, notes,
             success, attempts.
         """
+        if isinstance(file_paths, str):
+            import ast
+            try:
+                file_paths = ast.literal_eval(file_paths)
+            except Exception:
+                import json
+                try:
+                    file_paths = json.loads(file_paths)
+                except Exception:
+                    return json.dumps({"error": "file_paths must be a valid JSON array of strings"})
+            
+            if not isinstance(file_paths, list):
+                return json.dumps({"error": "file_paths must be a valid JSON array of strings"})
+
         result = asyncio.run(
             run_mapping_loop(
                 file_paths=[Path(p) for p in file_paths],
@@ -128,6 +142,7 @@ def _make_discover_schema_tool(cfg: LLMConfig):
         return json.dumps(
             {
                 "mapping": result.mapping,
+                "derivations": [d.to_dict() for d in result.derivations] if result.derivations else [],
                 "missing_required": result.missing_required,
                 "notes": result.notes,
                 "success": result.success,
