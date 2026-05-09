@@ -17,7 +17,6 @@ from tools.console import CustomConsole
 from agents.schema_discovery_agent import build_schema_discovery_agent
 from agents.data_validation_agent import build_data_validation_agent
 from agents.metric_computation_agent import build_metric_computation_agent
-from agents.visualization_agent import build_visualization_agent
 from agents.orchestrator import build_orchestrator
 
 async def main():
@@ -33,30 +32,30 @@ async def main():
     # Load configuration
     cfg = get_config(args.config)
     
-    # Create the central in-memory DuckDB connection
-    con = duckdb.connect()
+    # Create the persistent DuckDB connection
+    db_path = Path("results/portfolio.duckdb")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(db_path))
 
     # Instantiate all the specific sub-agents
     print("Building agents...")
     schema_agent = build_schema_discovery_agent(cfg)
     validation_agent = build_data_validation_agent(cfg, con)
     metric_agent = build_metric_computation_agent(cfg, con)
-    viz_agent = build_visualization_agent(cfg)
 
     # Instantiate the patched MagenticOne orchestrator
     print("Building orchestrator...")
     orchestrator = build_orchestrator(cfg, [
         schema_agent,
         validation_agent,
-        metric_agent,
-        viz_agent
+        metric_agent
     ])
 
     task_prompt = (
         f"Please analyze the following raw loan portfolio data files:\n"
         f"{json.dumps(file_paths, indent=2)}\n\n"
-        "Go through the complete pipeline: Map the schema, validate the data, "
-        "compute the portfolio metrics, and visualize the final results."
+        "Go through the pipeline: Map the schema, validate the data, "
+        "and compute the portfolio metrics. Save metrics to disk."
     )
 
     print("Starting Agent Loop...\n")
