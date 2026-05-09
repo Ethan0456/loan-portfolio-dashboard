@@ -1,0 +1,136 @@
+"""
+agents/metric_computation_agent.py  –  Metric Computation AutoGen agent.
+
+Provides a factory function that builds an AutoGen AssistantAgent
+responsible for computing all 9 portfolio metrics from the cleaned DuckDB tables.
+
+The agent:
+  1. Receives the DuckDB connection.
+  2. Calls the `compute_metrics` tool, which runs the metric engines.
+  3. Returns a JSON string containing all computed metrics.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import duckdb
+from autogen_agentchat.agents import AssistantAgent
+
+from tools.config_loader import LLMConfig
+from tools.llm_client import build_client
+from tools.metric_engine import (
+    metric_1_portfolio_summary,
+    metric_2_pos_by_dpd,
+    metric_3_collections_ts,
+    metric_4_collections_by_dpd,
+    metric_5_to_8_transition,
+    metric_9_cohort_repayment,
+)
+
+
+def build_metric_computation_agent(
+    cfg: LLMConfig, 
+    con: duckdb.DuckDBPyConnection
+) -> AssistantAgent:
+    """
+    Build and return the Metric Computation AssistantAgent.
+
+    The agent is wired with a single `compute_metrics` tool that runs the
+    deterministic metric logic and returns a JSON result.
+
+    Parameters
+    ----------
+    cfg : LLMConfig
+        A fully-resolved config from tools/config_loader.get_config().
+    con : duckdb.DuckDBPyConnection
+        The shared DuckDB connection containing the cleaned tables.
+
+    Returns
+    -------
+    autogen_agentchat.agents.AssistantAgent
+    """
+    model_client = build_client(cfg, agent="MetricComputation")
+
+    system_message = (
+        "You are the Metric Computation Agent.\n"
+        "Your role is to run the metric computation tool on the validated DuckDB tables.\n"
+        "When requested, you must call the `compute_metrics` tool without any filters to compute the base metrics.\n"
+        "Return the resulting metrics JSON exactly as output by the tool.\n"
+        "If it succeeds, summarize that all metrics were computed successfully."
+    )
+
+    agent = AssistantAgent(
+        name="MetricComputationAgent",
+        model_client=model_client,
+        system_message=system_message,
+        tools=[_make_compute_metrics_tool(con)],
+        reflect_on_tool_use=False,
+    )
+    return agent
+
+
+def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
+    """
+    Returns the `compute_metrics` callable registered as a tool on the agent.
+    """
+
+    def compute_metrics(
+        product_type: str | None = None,
+        region: str | None = None,
+        city: str | None = None,
+    ) -> str:
+        """
+        Run all metrics and return a single JSON-serializable string.
+        
+        Args:
+            product_type: Optional filter for product type.
+            region: Optional filter for region.
+            city: Optional filter for city.
+        """
+        # Determine if schedule exists dynamically instead of relying on dataset heuristics
+        tables = [r[0] for r in con.execute("SHOW TABLES").fetchall()]
+        has_schedule = "schedule_clean" in tables
+
+        filter_kwargs = dict(product_type=product_type, region=region, city=city)
+
+        m1 = metric_1_portfolio_summary(con, **filter_kwargs)
+        m2 = metric_2_pos_by_dpd(con, **filter_kwargs)
+        m3_monthly = metric_3_collections_ts(con, granularity="monthly", **filter_kwargs)
+        m3_quarterly = metric_3_collections_ts(con, granularity="quarterly", **filter_kwargs)
+        
+        # M4 requires the selected_month. We use the latest snapshot from M1.
+        latest = m1["snapshot_date"]
+        m4_latest = metric_4_collections_by_dpd(
+            con, selected_month=latest[:7] if latest else "", **filter_kwargs
+        )
+
+        # Transition matrices — latest month-end, monthly window
+        m5, m6, m7, m8 = metric_5_to_8_transition(
+            con, window_type="monthly", selected_end=latest, **filter_kwargs
+        )
+
+        m9 = metric_9_cohort_repayment(
+            con, has_schedule=has_schedule, **filter_kwargs
+        )
+
+        metrics_dict = {
+            "m1": dict(m1),
+            "m2": dict(m2),
+            "m3_monthly": dict(m3_monthly),
+            "m3_quarterly": dict(m3_quarterly),
+            "m4_latest": dict(m4_latest),
+            "m5": dict(m5),
+            "m6": dict(m6),
+            "m7": dict(m7),
+            "m8": dict(m8),
+            "m9": dict(m9),
+            "meta": {
+                "filters": filter_kwargs,
+            },
+        }
+        
+        return json.dumps(metrics_dict, indent=2)
+
+    return compute_metrics
