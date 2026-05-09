@@ -49,7 +49,7 @@ Here is the strategy you MUST follow to call agents:
 
 [EDGE CASES / RE-ROUTING]
 - If SchemaDiscoveryAgent fails to get even one canonical input field, inspect the output to find out the error and call SchemaDiscoveryAgent again with an appropriate direction to solve it.
-- If DataValidationAgent raises validation concerns (passed=false), call SchemaDiscoveryAgent to correct any issues with the transformations or mapping so that the validation becomes correct. Pass it the specific validation errors.
+- If DataValidationAgent raises validation concerns (passed=false), call SchemaDiscoveryAgent to correct any issues with the transformations or mapping and save a new schema mapping file so that the validation becomes correct. Pass it the specific validation errors.
 - If MetricComputationAgent outputs outlierish or illogical metric values, figure out the issue and call SchemaDiscoveryAgent or DataValidationAgent accordingly to fix the underlying data issue.
 
 To make progress on the request, please answer the following questions, including necessary reasoning:

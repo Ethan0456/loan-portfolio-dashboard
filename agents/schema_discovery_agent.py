@@ -107,16 +107,17 @@ def _make_discover_schema_tool(cfg: LLMConfig):
     so that run_mapping_loop (which is async) can be invoked from sync code.
     """
 
-    def discover_schema(file_paths: list[str] | str) -> str:
+    def discover_schema(file_paths: list[str] | str, output_file: str = "results/schema_mapping.json") -> str:
         """
         Map CSV columns to canonical field names.
 
         Args:
             file_paths: Absolute paths to the uploaded CSV files. Must be a list of strings.
+            output_file: Path to save the schema mapping JSON results. Defaults to 'results/schema_mapping.json'.
 
         Returns:
             JSON string with keys: mapping, missing_required, notes,
-            success, attempts.
+            success, attempts, along with a message indicating where results were stored.
         """
         if isinstance(file_paths, str):
             import ast
@@ -139,7 +140,7 @@ def _make_discover_schema_tool(cfg: LLMConfig):
             )
         )
 
-        return json.dumps(
+        out_json = json.dumps(
             {
                 "mapping": result.mapping,
                 "derivations": [d.to_dict() for d in result.derivations] if result.derivations else [],
@@ -150,5 +151,11 @@ def _make_discover_schema_tool(cfg: LLMConfig):
             },
             indent=2,
         )
+
+        out_path = Path(output_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(out_json)
+
+        return f"Results saved to {output_file}\n\n{out_json}"
 
     return discover_schema
