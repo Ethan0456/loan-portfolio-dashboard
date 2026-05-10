@@ -1,20 +1,27 @@
+from PIL import ExifTags
 import streamlit as st
 import subprocess
 import os
 import sys
 from pathlib import Path
+
+# Add root dir to sys path so local modules like tools and dashboard can be imported
+root_dir = Path(__file__).parent.parent.absolute()
+if str(root_dir) not in sys.path:
+    sys.path.insert(0, str(root_dir))
+
 import json
 import time
 import shutil
 from datetime import datetime
 import asyncio
 
+from tools.logger import get_logger
+
+logger = get_logger(name="StreamlitUI")
+
 st.set_page_config(page_title="Parse.ai Loan Analytics", layout="wide")
 st.title("Parse.ai Loan Portfolio Analytics Dashboard")
-
-root_dir = Path(__file__).parent.parent.absolute()
-if str(root_dir) not in sys.path:
-    sys.path.append(str(root_dir))
 
 from dashboard.visualization_agent import generate_executive_summary
 

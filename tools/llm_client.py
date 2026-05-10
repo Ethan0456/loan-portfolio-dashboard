@@ -144,8 +144,18 @@ class _TrackedClient:
     ) -> "CreateResult":
         import time
         from tools.observability import record as obs_record
+        from tools.logger import get_logger
+        
+        logger = get_logger("LLMClient")
 
         extra_create_args = extra_create_args or {}
+
+        # Log the request
+        logger.info(f"LLM API Request to {self._cfg.model}", extra={
+            "agent": self._agent,
+            "provider": self._cfg.provider,
+            "messages": [m.model_dump() if hasattr(m, 'model_dump') else str(m) for m in messages]
+        })
 
         t0 = time.perf_counter()
         result = await self._client.create(
