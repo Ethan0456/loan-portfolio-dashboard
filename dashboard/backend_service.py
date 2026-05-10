@@ -52,7 +52,7 @@ async def run_pipeline_stream(file_paths, config_name, db_path):
             logger.info(f"Agent Event Yielded: {source} ({msg_type})", extra={
                 "source": source,
                 "msg_type": msg_type,
-                "payload": msg.model_dump() if hasattr(msg, 'model_dump') else str(msg)
+                "payload": str(msg.model_dump()) if hasattr(msg, 'model_dump') else str(msg)
             })
             
             # Send status updates based on active agent
