@@ -140,6 +140,8 @@ if generate_btn and is_new:
         (old_logs / "llm_usage.jsonl").unlink(missing_ok=True)
     
     # Run pipeline
+    import threading
+    import queue
     from dashboard.backend_service import run_pipeline_stream
     
     with log_expander.container():
@@ -148,16 +150,53 @@ if generate_btn and is_new:
     db_path = root_dir / "results" / "portfolio.duckdb"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     
-    full_log, success = asyncio.run(
-        run_pipeline_stream(
-            session_files_to_process, 
-            selected_config, 
-            status_container, 
-            log_placeholder, 
-            db_path
-        )
-    )
+    def run_pipeline_in_thread(files, cfg_name, db, q):
+        async def _run():
+            async for event in run_pipeline_stream(files, cfg_name, db):
+                q.put(event)
+            q.put({"type": "finished"})
+            
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_run())
+        finally:
+            loop.close()
+
+    q = queue.Queue()
+    thread = threading.Thread(target=run_pipeline_in_thread, args=(session_files_to_process, selected_config, db_path, q))
+    thread.start()
     
+    full_log = ""
+    success = False
+    
+    while True:
+        try:
+            event = q.get(timeout=0.1)
+            if event["type"] == "status":
+                status_container.info(f"🔄 {event['stage']}")
+            elif event["type"] == "log":
+                full_log += event["content"]
+                log_placeholder.code(full_log[-4000:], language="text")
+            elif event["type"] == "done":
+                success = event["success"]
+            elif event["type"] == "finished":
+                break
+        except queue.Empty:
+            if not thread.is_alive():
+                # process remaining
+                while not q.empty():
+                    event = q.get()
+                    if event["type"] == "status":
+                        status_container.info(f"🔄 {event['stage']}")
+                    elif event["type"] == "log":
+                        full_log += event["content"]
+                        log_placeholder.code(full_log[-4000:], language="text")
+                    elif event["type"] == "done":
+                        success = event["success"]
+                break
+            time.sleep(0.01)
+            
     if success:
         status_container.success("✅ Backend Pipeline Completed Successfully! Metrics saved to session.")
         

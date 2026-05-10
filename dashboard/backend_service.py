@@ -11,7 +11,7 @@ from agents.orchestrator import build_orchestrator
 
 from autogen_agentchat.messages import TextMessage
 
-async def run_pipeline_stream(file_paths, config_name, status_container, log_placeholder, db_path):
+async def run_pipeline_stream(file_paths, config_name, db_path):
     cfg = get_config(config_name)
     
     # Connect to duckdb
@@ -36,46 +36,44 @@ async def run_pipeline_stream(file_paths, config_name, status_container, log_pla
         "and compute the portfolio metrics. Save metrics to disk."
     )
     
-    full_log = ""
-    
     try:
         async for msg in orchestrator.run_stream(task=task_prompt):
-            # Format message
-            if hasattr(msg, "source"):
-                source = msg.source
-            else:
-                source = "System"
-                
-            if isinstance(msg, TextMessage):
-                header = f"[{source}]"
-                content = getattr(msg, "content", "")
-                full_log += f"{header}\n{content}\n\n"
-                
-                # Update status container based on source
-                if source == "SchemaDiscoveryAgent":
-                    status_container.info("🔄 Stage 1: SchemaDiscoveryAgent is mapping fields...")
-                elif source == "DataValidationAgent":
-                    status_container.info("🔄 Stage 2: DataValidationAgent is validating data...")
-                elif source == "MetricComputationAgent":
-                    status_container.info("🔄 Stage 3: MetricComputationAgent is generating metrics...")
-                elif source == "Orchestrator":
-                    status_container.info("⚙️ Orchestrator is planning the next step...")
-                    
-            elif getattr(msg, "__class__", None) and "ToolCallMessage" in msg.__class__.__name__:
-                full_log += f"[{source} - Tool Call]\nExecuting tools...\n\n"
-            elif getattr(msg, "__class__", None) and "ToolCallResultMessage" in msg.__class__.__name__:
-                full_log += f"[{source} - Tool Result]\nTool execution completed.\n\n"
-            else:
-                # TaskResult or other
-                pass
-                
-            # Keep log string size manageable in Streamlit UI
-            log_placeholder.code(full_log[-4000:], language="text")
+            source = getattr(msg, "source", "System")
+            msg_type = msg.__class__.__name__
+            content = getattr(msg, "content", None)
             
-        return full_log, True
+            # Send status updates based on active agent
+            if source == "SchemaDiscoveryAgent":
+                yield {"type": "status", "stage": "Stage 1: SchemaDiscoveryAgent is mapping fields..."}
+            elif source == "DataValidationAgent":
+                yield {"type": "status", "stage": "Stage 2: DataValidationAgent is validating data..."}
+            elif source == "MetricComputationAgent":
+                yield {"type": "status", "stage": "Stage 3: MetricComputationAgent is generating metrics..."}
+            elif source == "Orchestrator":
+                yield {"type": "status", "stage": "⚙️ Orchestrator is planning the next step..."}
+            
+            # Send message logs
+            if "ToolCallMessage" in msg_type or msg_type == "ToolCallRequestEvent":
+                calls = []
+                if isinstance(content, list):
+                    for c in content:
+                        if hasattr(c, "name"):
+                            calls.append(c.name)
+                        elif isinstance(c, dict) and "name" in c:
+                            calls.append(c["name"])
+                content_str = f"Executing tools: {', '.join(calls)}" if calls else str(content)
+                yield {"type": "log", "content": f"[{source} - Tool Call]\n{content_str}\n\n"}
+            elif "ToolCallResultMessage" in msg_type or msg_type == "ToolCallExecutionEvent":
+                yield {"type": "log", "content": f"[{source} - Tool Result]\nTool execution completed.\n\n"}
+            elif "TextMessage" in msg_type or msg_type == "TextMessage":
+                content_str = str(content) if content is not None else ""
+                yield {"type": "log", "content": f"[{source}]\n{content_str}\n\n"}
+            else:
+                yield {"type": "log", "content": f"[{source} - {msg_type}]\n{str(content)}\n\n"}
+                
+        yield {"type": "done", "success": True}
     except Exception as e:
-        full_log += f"\nERROR: {str(e)}\n"
-        log_placeholder.code(full_log[-4000:], language="text")
-        return full_log, False
+        yield {"type": "log", "content": f"\nERROR: {str(e)}\n"}
+        yield {"type": "done", "success": False}
     finally:
         con.close()
