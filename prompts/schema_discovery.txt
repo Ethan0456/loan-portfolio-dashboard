@@ -31,7 +31,7 @@ to a canonical field name used by the Parse.ai analytics pipeline.
 {{
   "mapping": {{
     "<file_name>": {{
-      "<csv_col>": "<canonical_field | null>",
+      "<csv_column_name>": "<canonical_field_name> | null",
       ...
     }}
   }},
