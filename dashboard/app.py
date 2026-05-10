@@ -140,30 +140,25 @@ if generate_btn and is_new:
         (old_logs / "llm_usage.jsonl").unlink(missing_ok=True)
     
     # Run pipeline
-    cmd = [sys.executable, str(root_dir / "main.py"), "--config", selected_config] + session_files_to_process
+    from dashboard.backend_service import run_pipeline_stream
     
-    full_log = ""
     with log_expander.container():
-        log_placeholder = st.code("", language="text")
+        log_placeholder = st.empty()
         
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=str(root_dir)
+    db_path = root_dir / "results" / "portfolio.duckdb"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    full_log, success = asyncio.run(
+        run_pipeline_stream(
+            session_files_to_process, 
+            selected_config, 
+            status_container, 
+            log_placeholder, 
+            db_path
+        )
     )
     
-    for line in iter(process.stdout.readline, ''):
-        full_log += line
-        if "[SchemaDiscoveryAgent]" in line and "requested tools" in line:
-            status_container.info("🔄 Stage 1: Discovering Schema and Mapping Fields...")
-        elif "DataValidationAgent" in line and "requested tools" in line:
-            status_container.info("🔄 Stage 2: Joining Tables and Validating Data...")
-        elif "MetricComputationAgent" in line and "requested tools" in line:
-            status_container.info("🔄 Stage 3: Generating Portfolio Metrics...")
-        log_placeholder.code(full_log[-3000:], language="text")
-        
-    process.stdout.close()
-    return_code = process.wait()
-    
-    if return_code == 0:
+    if success:
         status_container.success("✅ Backend Pipeline Completed Successfully! Metrics saved to session.")
         
         # Save trajectory
