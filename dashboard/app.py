@@ -358,24 +358,29 @@ if not is_new and session_path.exists():
             else:
                 st.session_state["chat_history"] = []
                 
-        for msg in st.session_state["chat_history"]:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
+        messages_container = st.container(height=600)
+        
+        with messages_container:
+            for msg in st.session_state["chat_history"]:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
                 
         user_input = st.chat_input("Ask a question about the portfolio data...")
         if user_input:
             st.session_state["chat_history"].append({"role": "user", "content": user_input})
-            with st.chat_message("user"):
-                st.markdown(user_input)
-                
-            with st.chat_message("assistant"):
-                with st.spinner("Thinking..."):
-                    try:
-                        reply = asyncio.run(ask_interaction_agent(user_input, session_path, selected_config))
-                        st.markdown(reply)
-                        st.session_state["chat_history"].append({"role": "assistant", "content": reply})
-                        
-                        with open(chat_file, "w") as f:
-                            json.dump(st.session_state["chat_history"], f, indent=2)
-                    except Exception as e:
-                        st.error(f"Error communicating with agent: {e}")
+            
+            with messages_container:
+                with st.chat_message("user"):
+                    st.markdown(user_input)
+                    
+                with st.chat_message("assistant"):
+                    with st.spinner("Thinking..."):
+                        try:
+                            reply = asyncio.run(ask_interaction_agent(user_input, session_path, selected_config))
+                            st.markdown(reply)
+                            st.session_state["chat_history"].append({"role": "assistant", "content": reply})
+                            
+                            with open(chat_file, "w") as f:
+                                json.dump(st.session_state["chat_history"], f, indent=2)
+                        except Exception as e:
+                            st.error(f"Error communicating with agent: {e}")
