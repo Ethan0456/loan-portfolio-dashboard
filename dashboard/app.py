@@ -197,27 +197,27 @@ if generate_btn and is_new:
                 break
             time.sleep(0.01)
             
+    # ALWAYS save trajectory and logs, even if the pipeline failed partway through
+    with open(new_session_path / "trajectory.txt", "w") as f:
+        f.write(full_log)
+        
+    if old_results.exists():
+        for filename in ["portfolio_metrics.json", "portfolio.duckdb", "schema_mapping.json"]:
+            if (old_results / filename).exists():
+                shutil.copy(old_results / filename, new_session_path / filename)
+                
+    if (old_logs / "llm_usage.jsonl").exists():
+        shutil.copy(old_logs / "llm_usage.jsonl", new_session_path / "llm_usage.jsonl")
+
     if success:
         status_container.success("✅ Backend Pipeline Completed Successfully! Metrics saved to session.")
-        
-        # Save trajectory
-        with open(new_session_path / "trajectory.txt", "w") as f:
-            f.write(full_log)
-            
-        # Move results
-        if old_results.exists():
-            for filename in ["portfolio_metrics.json", "portfolio.duckdb", "schema_mapping.json"]:
-                if (old_results / filename).exists():
-                    shutil.copy(old_results / filename, new_session_path / filename)
-        
-        if (old_logs / "llm_usage.jsonl").exists():
-            shutil.copy(old_logs / "llm_usage.jsonl", new_session_path / "llm_usage.jsonl")
-            
-        # Switch session
         st.session_state["current_session"] = session_id
         st.rerun()
     else:
         status_container.error("❌ Pipeline Failed. Check the Backend Trajectory tab for details.")
+        # Switch session so the user can inspect the failed trajectory
+        st.session_state["current_session"] = session_id
+        st.rerun()
 
 # 3. Display Logic for Active Session
 if not is_new and session_path.exists():
