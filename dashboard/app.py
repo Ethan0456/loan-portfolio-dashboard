@@ -1,7 +1,4 @@
-from PIL import ExifTags
 import streamlit as st
-import subprocess
-import os
 import sys
 from pathlib import Path
 
@@ -57,7 +54,7 @@ st.sidebar.markdown("---")
 
 # 1. Inputs (New Session) or Cached Inputs (Past Session)
 files_to_process = []
-selected_config = "openai-gpt-4o"
+selected_config = "modal-glm-5.1-fp8"
 
 if is_new:
     st.sidebar.subheader("New Analysis Setup")
