@@ -30,6 +30,7 @@ Token tracking
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Sequence
 
 from tools.config_loader import LLMConfig
@@ -149,6 +150,7 @@ class _TrackedClient:
         logger = get_logger("LLMClient")
 
         extra_create_args = extra_create_args or {}
+        serialized_prompt = _serialize_messages(messages)
 
         # Log the request
         logger.info(f"LLM API Request to {self._cfg.model}", extra={
@@ -171,6 +173,7 @@ class _TrackedClient:
         usage: "RequestUsage | None" = getattr(result, "usage", None)
         prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
         completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        serialized_output = _serialize_output(getattr(result, "content", None))
 
         obs_record(
             agent=self._agent,
@@ -180,6 +183,8 @@ class _TrackedClient:
             latency_ms=latency_ms,
             input_cost_per_mtok=self._cfg.cost.input_cost_per_mtok,
             output_cost_per_mtok=self._cfg.cost.output_cost_per_mtok,
+            input_prompt=serialized_prompt,
+            output_text=serialized_output,
         )
 
         return result
@@ -196,3 +201,40 @@ class _TrackedClient:
             f"<_TrackedClient agent={self._agent!r} "
             f"model={self._cfg.model!r} provider={self._cfg.provider!r}>"
         )
+
+
+def _serialize_messages(messages: "Sequence[LLMMessage]") -> str:
+    parts: list[str] = []
+    for msg in messages:
+        source = getattr(msg, "source", None) or getattr(msg, "type", None) or msg.__class__.__name__
+        content = getattr(msg, "content", None)
+        if isinstance(content, list):
+            content_str = _serialize_output(content)
+        else:
+            content_str = str(content)
+        parts.append(f"[{source}]\n{content_str}")
+    return "\n\n".join(parts)
+
+
+def _serialize_output(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        items: list[str] = []
+        for item in content:
+            if hasattr(item, "model_dump"):
+                try:
+                    items.append(json.dumps(item.model_dump(), ensure_ascii=False, indent=2))
+                except Exception:
+                    items.append(str(item))
+            else:
+                items.append(str(item))
+        return "\n".join(items)
+    if hasattr(content, "model_dump"):
+        try:
+            return json.dumps(content.model_dump(), ensure_ascii=False, indent=2)
+        except Exception:
+            return str(content)
+    return str(content)

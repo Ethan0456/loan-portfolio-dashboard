@@ -73,6 +73,8 @@ class UsageRecord:
     cost_usd: float
     input_cost_per_mtok: float     # from LLMConfig.cost
     output_cost_per_mtok: float
+    input_prompt: Optional[str] = None
+    output_text: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -98,6 +100,8 @@ def record(
     latency_ms: float,
     input_cost_per_mtok: float = 0.0,
     output_cost_per_mtok: float = 0.0,
+    input_prompt: str | None = None,
+    output_text: str | None = None,
 ) -> UsageRecord:
     """
     Record one LLM API call.
@@ -140,6 +144,8 @@ def record(
         cost_usd=round(cost_usd, 8),
         input_cost_per_mtok=input_cost_per_mtok,
         output_cost_per_mtok=output_cost_per_mtok,
+        input_prompt=input_prompt,
+        output_text=output_text,
     )
 
     with _lock:

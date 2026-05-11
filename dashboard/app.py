@@ -276,7 +276,18 @@ if not is_new and session_path.exists():
 
                 st.space(size=10)
                 st.markdown("### Usage Table")
-                cols = ["timestamp", "agent", "model", "prompt_tokens", "completion_tokens"]
+                cols = [
+                    "ts",
+                    "agent",
+                    "model",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "latency_ms",
+                    "cost_usd",
+                    "input_prompt",
+                    "output_text",
+                ]
                 cols = [c for c in cols if c in df_usage.columns] + [c for c in df_usage.columns if c not in cols]
                 df_usage = df_usage[cols]
                 st.dataframe(df_usage, use_container_width=True)
