@@ -24,6 +24,7 @@ from datetime import date
 from typing import Literal
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from canonical.model import dpd_to_bucket, DPD_BUCKET_ORDER
@@ -611,41 +612,197 @@ def _compute_interest_outstanding(
         )
         return loan_df
 
-    has_sched = sched_df is not None and "scheduled_interest_cumulative" in sched_df.columns and "due_date" in sched_df.columns
-    has_coll = coll_df is not None and "interest_collected" in coll_df.columns and "actual_payment_date" in coll_df.columns
+    if "loan_id" not in loan_df.columns:
+        loan_df["interest_outstanding"] = 0.0
+        report.warnings.append(
+            "Could not derive interest_outstanding because loan_id is missing after mapping. "
+            "Interest Outstanding KPI will show 0."
+        )
+        return loan_df
 
-    if has_sched and has_coll:
-        import duckdb
-        query = """
-            SELECT 
-                l.*,
-                GREATEST(0.0, COALESCE(s.sched_int, 0.0) - COALESCE(c.coll_int, 0.0)) AS computed_interest_outstanding
-            FROM loan_df l
-            LEFT JOIN LATERAL (
-                SELECT MAX(scheduled_interest_cumulative) AS sched_int
-                FROM sched_df
-                WHERE loan_id = l.loan_id AND due_date <= l.snapshot_date
-            ) s ON true
-            LEFT JOIN LATERAL (
-                SELECT SUM(interest_collected) AS coll_int
-                FROM coll_df
-                WHERE loan_id = l.loan_id AND actual_payment_date <= l.snapshot_date
-            ) c ON true
-        """
-        # Execute using DuckDB which can read the pandas DataFrames from local variables
-        res_df = duckdb.query(query).df()
-        loan_df["interest_outstanding"] = res_df["computed_interest_outstanding"].fillna(0.0)
-        
+    schedule_cumulative: pd.DataFrame | None = None
+    schedule_method: str | None = None
+    if sched_df is not None and "loan_id" in sched_df.columns and "due_date" in sched_df.columns:
+        sched_work = sched_df.copy()
+        sched_work["due_date"] = pd.to_datetime(sched_work["due_date"], errors="coerce")
+        sched_work = sched_work[sched_work["due_date"].notna()].copy()
+
+        if "scheduled_interest_cumulative" in sched_work.columns:
+            sched_work["scheduled_interest_cumulative"] = pd.to_numeric(
+                sched_work["scheduled_interest_cumulative"], errors="coerce"
+            )
+            schedule_cumulative = (
+                sched_work.dropna(subset=["scheduled_interest_cumulative"])
+                .groupby(["loan_id", "due_date"], as_index=False)["scheduled_interest_cumulative"]
+                .max()
+                .sort_values(["loan_id", "due_date"])
+            )
+            schedule_method = "scheduled_interest_cumulative"
+        else:
+            row_interest_col = None
+            if "scheduled_interest_component" in sched_work.columns:
+                row_interest_col = "scheduled_interest_component"
+            elif "interest_component_scheduled" in sched_work.columns:
+                row_interest_col = "interest_component_scheduled"
+            elif (
+                "emi_due" in sched_work.columns
+                and (
+                    "scheduled_principal_component" in sched_work.columns
+                    or "principal_component_scheduled" in sched_work.columns
+                )
+            ):
+                principal_col = (
+                    "scheduled_principal_component"
+                    if "scheduled_principal_component" in sched_work.columns
+                    else "principal_component_scheduled"
+                )
+                sched_work["_derived_scheduled_interest_component"] = (
+                    pd.to_numeric(sched_work["emi_due"], errors="coerce").fillna(0.0)
+                    - pd.to_numeric(sched_work[principal_col], errors="coerce").fillna(0.0)
+                )
+                row_interest_col = "_derived_scheduled_interest_component"
+
+            if row_interest_col is not None:
+                sched_work[row_interest_col] = pd.to_numeric(
+                    sched_work[row_interest_col], errors="coerce"
+                ).fillna(0.0)
+                schedule_cumulative = (
+                    sched_work.groupby(["loan_id", "due_date"], as_index=False)[row_interest_col]
+                    .sum()
+                    .sort_values(["loan_id", "due_date"])
+                )
+                schedule_cumulative.rename(
+                    columns={row_interest_col: "scheduled_interest_increment"},
+                    inplace=True,
+                )
+                schedule_cumulative["scheduled_interest_cumulative"] = (
+                    schedule_cumulative.groupby("loan_id")["scheduled_interest_increment"].cumsum()
+                )
+                schedule_cumulative = schedule_cumulative[
+                    ["loan_id", "due_date", "scheduled_interest_cumulative"]
+                ]
+                schedule_method = "scheduled_interest_component"
+
+    collection_cumulative: pd.DataFrame | None = None
+    collection_method: str | None = None
+    collection_sources: list[tuple[str, pd.DataFrame]] = []
+    if coll_df is not None:
+        collection_sources.append(("collections_clean", coll_df))
+    if sched_df is not None:
+        collection_sources.append(("schedule_clean", sched_df))
+
+    for source_name, source_df in collection_sources:
+        if "loan_id" not in source_df.columns:
+            continue
+
+        payment_date_col = None
+        if "actual_payment_date" in source_df.columns:
+            payment_date_col = "actual_payment_date"
+        elif "payment_date" in source_df.columns:
+            payment_date_col = "payment_date"
+        if payment_date_col is None:
+            continue
+
+        interest_col = None
+        if "interest_collected" in source_df.columns:
+            interest_col = "interest_collected"
+        elif "interest_collected_1" in source_df.columns:
+            interest_col = "interest_collected_1"
+        if interest_col is None:
+            continue
+
+        coll_work = source_df.copy()
+        coll_work[payment_date_col] = pd.to_datetime(coll_work[payment_date_col], errors="coerce")
+        coll_work = coll_work[coll_work[payment_date_col].notna()].copy()
+        if coll_work.empty:
+            continue
+
+        coll_work[interest_col] = pd.to_numeric(coll_work[interest_col], errors="coerce").fillna(0.0)
+        collection_cumulative = (
+            coll_work.groupby(["loan_id", payment_date_col], as_index=False)[interest_col]
+            .sum()
+            .sort_values(["loan_id", payment_date_col])
+        )
+        collection_cumulative["interest_collected_cumulative"] = (
+            collection_cumulative.groupby("loan_id")[interest_col].cumsum()
+        )
+        collection_cumulative.rename(columns={payment_date_col: "payment_date"}, inplace=True)
+        collection_cumulative = collection_cumulative[
+            ["loan_id", "payment_date", "interest_collected_cumulative"]
+        ]
+        collection_method = source_name
+        break
+
+    if schedule_cumulative is not None and collection_cumulative is not None:
+        loan_df["interest_outstanding"] = 0.0
+        loan_points = loan_df[["loan_id", "snapshot_date"]].copy()
+        loan_points["snapshot_date"] = pd.to_datetime(loan_points["snapshot_date"], errors="coerce")
+
+        sched_lookup = {
+            loan_id: (
+                grp["due_date"].to_numpy(dtype="datetime64[ns]"),
+                grp["scheduled_interest_cumulative"].to_numpy(dtype=float),
+            )
+            for loan_id, grp in schedule_cumulative.sort_values(["loan_id", "due_date"]).groupby("loan_id")
+        }
+        coll_lookup = {
+            loan_id: (
+                grp["payment_date"].to_numpy(dtype="datetime64[ns]"),
+                grp["interest_collected_cumulative"].to_numpy(dtype=float),
+            )
+            for loan_id, grp in collection_cumulative.sort_values(["loan_id", "payment_date"]).groupby("loan_id")
+        }
+
+        computed = np.zeros(len(loan_points), dtype=float)
+        for idx, row in loan_points.iterrows():
+            snapshot = row["snapshot_date"]
+            loan_id = row["loan_id"]
+            if pd.isna(snapshot):
+                continue
+
+            snapshot_np = np.datetime64(snapshot.to_datetime64())
+
+            sched_dates, sched_vals = sched_lookup.get(
+                loan_id,
+                (np.array([], dtype="datetime64[ns]"), np.array([], dtype=float)),
+            )
+            coll_dates, coll_vals = coll_lookup.get(
+                loan_id,
+                (np.array([], dtype="datetime64[ns]"), np.array([], dtype=float)),
+            )
+
+            sched_total = 0.0
+            if len(sched_dates):
+                sched_pos = sched_dates.searchsorted(snapshot_np, side="right") - 1
+                if sched_pos >= 0:
+                    sched_total = float(sched_vals[sched_pos])
+
+            coll_total = 0.0
+            if len(coll_dates):
+                coll_pos = coll_dates.searchsorted(snapshot_np, side="right") - 1
+                if coll_pos >= 0:
+                    coll_total = float(coll_vals[coll_pos])
+
+            computed[idx] = max(0.0, sched_total - coll_total)
+
+        loan_df["interest_outstanding"] = computed
+
         report.warnings.append(
             "⚠️  ASSUMPTION: interest_outstanding derived point-in-time as "
-            "(MAX scheduled_interest_cumulative <= snapshot) - (SUM interest_collected <= snapshot). "
-            "Documented in README.md."
+            "(cumulative scheduled interest due up to snapshot) - "
+            "(cumulative interest collected up to snapshot). "
+            f"Schedule source: {schedule_method}; collection source: {collection_method}."
         )
     else:
         loan_df["interest_outstanding"] = 0.0
+        missing_bits = []
+        if schedule_cumulative is None:
+            missing_bits.append("scheduled interest schedule")
+        if collection_cumulative is None:
+            missing_bits.append("interest collection history")
         report.warnings.append(
-            "Could not derive interest_outstanding (missing schedule/collection data or required date columns). "
-            "Interest Outstanding KPI will show 0."
+            "Could not derive interest_outstanding because the mapped canonical data does not contain enough "
+            f"information for {' and '.join(missing_bits)}. Interest Outstanding KPI will show 0."
         )
 
     return loan_df

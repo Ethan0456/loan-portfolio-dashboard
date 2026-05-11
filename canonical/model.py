@@ -183,6 +183,28 @@ CANONICAL_FIELDS: dict[str, dict] = {
             "cumulative_interest_paid_INR",
         ],
     },
+    "scheduled_principal_component": {
+        "description": "Scheduled principal component of an instalment (INR).",
+        "type": "numeric_inr",
+        "required": False,
+        "example_source_cols": [
+            "principal_component_scheduled",
+            "scheduled_principal_component",
+            "principal_due",
+            "scheduled_principal",
+        ],
+    },
+    "scheduled_interest_component": {
+        "description": "Scheduled interest component of an instalment (INR).",
+        "type": "numeric_inr",
+        "required": False,
+        "example_source_cols": [
+            "interest_component_scheduled",
+            "scheduled_interest_component",
+            "interest_due",
+            "scheduled_interest",
+        ],
+    },
     "scheduled_interest_cumulative": {
         "description": "Cumulative scheduled interest to date (INR). Used to derive interest_outstanding.",
         "type": "numeric_inr",
