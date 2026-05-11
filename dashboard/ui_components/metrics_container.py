@@ -4,6 +4,7 @@ import altair as alt
 from pathlib import Path
 import duckdb
 import sys
+from matplotlib import cm
 
 # Add root dir to sys path so local modules like tools and dashboard can be imported
 root_dir = Path(__file__).parent.parent.absolute()
@@ -305,28 +306,27 @@ def _matrix_cell_style(
     col_idx: int,
     max_value: float,
 ) -> str:
-    if max_value <= 0:
-        intensity = 0
-    else:
-        intensity = min(abs(value) / max_value, 1.0)
 
-    if row_idx == col_idx:
-        base = 235 - int(35 * intensity)
-        return (
-            f"background-color: rgb({base}, {base}, {base}); "
-            "color: #111827; font-weight: 600;"
-        )
+    # Normalize value to 0-1
+    intensity = 0 if max_value <= 0 else min(abs(value) / max_value, 1.0)
 
-    shade = 245 - int(120 * intensity)
-    if col_idx < row_idx:
-        return (
-            f"background-color: rgb({shade}, 239, 239); "
-            "color: #7F1D1D;"
-        )
+    # Get OrRd colormap
+    cmap = cm.get_cmap("OrRd")
+
+    # RGBA values in range 0-1
+    r, g, b, _ = cmap(intensity)
+
+    # Convert to 0-255 RGB
+    red = int(r * 255)
+    green = int(g * 255)
+    blue = int(b * 255)
+
+    text_color = "#111827" if intensity < 0.6 else "#FFFFFF"
+    font_weight = "700" if row_idx == col_idx else "600"
 
     return (
-        f"background-color: rgb(236, {shade}, 236); "
-        "color: #166534;"
+        f"background-color: rgb({red}, {green}, {blue}); "
+        f"color: {text_color}; font-weight: {font_weight};"
     )
 
 
