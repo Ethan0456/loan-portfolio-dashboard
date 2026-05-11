@@ -76,6 +76,114 @@ def _table_columns(
         return set()
 
 
+def _normalize_period_key(label: str | None) -> str | None:
+    if not label:
+        return None
+    label = str(label).strip()
+    if len(label) == 7 and label[4] == "-":
+        return label
+    parsed = pd.to_datetime(label, errors="coerce")
+    if pd.isna(parsed):
+        return label
+    return parsed.strftime("%Y-%m")
+
+
+def _canonical_bucket_case(
+    *,
+    dpd_expr: str | None = None,
+    bucket_expr: str | None = None,
+) -> str:
+    bucket_fallback = "NULL"
+    if bucket_expr:
+        bucket_upper = f"UPPER(TRIM(CAST({bucket_expr} AS VARCHAR)))"
+        bucket_fallback = f"""
+            CASE
+                WHEN {bucket_upper} LIKE '%CURRENT%' OR {bucket_upper} IN ('0', '0 DPD') THEN 'Current (0 DPD)'
+                WHEN {bucket_upper} LIKE '%01-30%' OR {bucket_upper} LIKE '%1-30%' THEN 'DPD 1-30'
+                WHEN {bucket_upper} LIKE '%31-60%' THEN 'DPD 31-60'
+                WHEN {bucket_upper} LIKE '%61-90%' THEN 'DPD 61-90'
+                WHEN {bucket_upper} LIKE '%90+%' OR {bucket_upper} LIKE '%91-180%' OR {bucket_upper} LIKE '%181+%' THEN 'DPD 90+'
+                ELSE NULL
+            END
+        """
+
+    if dpd_expr:
+        return f"""
+            CASE
+                WHEN {dpd_expr} IS NULL THEN COALESCE({bucket_fallback}, 'Current (0 DPD)')
+                WHEN {dpd_expr} <= 0 THEN 'Current (0 DPD)'
+                WHEN {dpd_expr} <= 30 THEN 'DPD 1-30'
+                WHEN {dpd_expr} <= 60 THEN 'DPD 31-60'
+                WHEN {dpd_expr} <= 90 THEN 'DPD 61-90'
+                ELSE 'DPD 90+'
+            END
+        """
+    return f"COALESCE({bucket_fallback}, 'Current (0 DPD)')"
+
+
+def _month_panel_source(
+    con: duckdb.DuckDBPyConnection,
+) -> str | None:
+    tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    if "schedule_clean" in tables:
+        columns = _table_columns(con, "schedule_clean")
+        if {"loan_id", "due_date", "principal_outstanding", "dpd"}.issubset(columns):
+            return "schedule_clean"
+
+    if "collections_clean" in tables:
+        columns = _table_columns(con, "collections_clean")
+        if {"loan_id", "snapshot_date", "principal_outstanding", "dpd"}.issubset(columns):
+            return "collections_clean"
+
+    return None
+
+
+def _month_panel_period_expr(table_alias: str, table_name: str) -> str:
+    if table_name == "schedule_clean":
+        return f"STRFTIME(DATE_TRUNC('month', {table_alias}.due_date), '%Y-%m')"
+    return f"CAST({table_alias}.snapshot_date AS VARCHAR)"
+
+
+def _month_panel_bucket_expr(table_alias: str) -> str:
+    return _canonical_bucket_case(
+        dpd_expr=f"{table_alias}.dpd",
+        bucket_expr=f"{table_alias}.dpd_bucket",
+    )
+
+
+def _ordered_history_periods(con: duckdb.DuckDBPyConnection) -> list[str]:
+    table_name = _month_panel_source(con)
+    if not table_name:
+        return []
+    period_expr = _month_panel_period_expr("t", table_name)
+    rows = con.execute(
+        f"""
+        SELECT DISTINCT {period_expr} AS period_key
+        FROM {table_name} t
+        WHERE {period_expr} IS NOT NULL
+        ORDER BY 1
+        """
+    ).fetchall()
+    return [row[0] for row in rows if row[0]]
+
+
+def _quarter_end_period_key(period_key: str) -> str | None:
+    normalized = _normalize_period_key(period_key)
+    if not normalized:
+        return None
+    month_period = pd.Period(normalized, freq="M")
+    return month_period.asfreq("Q").asfreq("M", how="end").strftime("%Y-%m")
+
+
+def _previous_quarter_end_period_key(period_key: str) -> str | None:
+    normalized = _normalize_period_key(period_key)
+    if not normalized:
+        return None
+    month_period = pd.Period(normalized, freq="M")
+    prev_quarter = month_period.asfreq("Q") - 1
+    return prev_quarter.asfreq("M", how="end").strftime("%Y-%m")
+
+
 # ---------------------------------------------------------------------------
 # Metric 1 — Portfolio Summary (5 KPIs + MoM deltas)
 # ---------------------------------------------------------------------------
@@ -262,26 +370,29 @@ def metric_4_collections_by_dpd(
     region: str | None = None,
     city: str | None = None,
 ) -> CollectionsByDPDBucket:
-    # prior month-end snapshot for starting DPD bucket
-    sql_prior = f"""
-        SELECT MAX(snapshot_date)::DATE::VARCHAR FROM loans_clean
-        WHERE snapshot_date::DATE < DATE_TRUNC('month', '{selected_month}-01'::DATE)
-    """
-    prior_snap = con.execute(sql_prior).fetchone()[0]
+    selected_month = _normalize_period_key(selected_month) or selected_month
+    periods = _ordered_history_periods(con)
+    if selected_month not in periods:
+        return CollectionsByDPDBucket(
+            selected_month=selected_month,
+            buckets=DPD_BUCKET_ORDER,
+            emi_due_cr=[0.0] * 5,
+            amount_collected_cr=[0.0] * 5,
+            efficiency_rate_pct=[0.0] * 5,
+        )
 
-    loan_filt = _filter_clause(product_type, region, city, table_alias="l_prior")
+    selected_index = periods.index(selected_month)
+    prior_month = periods[selected_index - 1] if selected_index > 0 else None
+
+    loan_filt = _filter_clause(product_type, region, city, table_alias="l")
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     has_schedule = "schedule_clean" in tables
-    has_collections = "collections_clean" in tables
     schedule_columns = _table_columns(con, "schedule_clean") if has_schedule else set()
-    collection_columns = _table_columns(con, "collections_clean") if has_collections else set()
 
     if (
-        not prior_snap
+        not prior_month
         or not has_schedule
-        or not has_collections
-        or not {"loan_id", "due_date", "emi_due"}.issubset(schedule_columns)
-        or not {"loan_id", "actual_payment_date"}.issubset(collection_columns)
+        or not {"loan_id", "due_date", "emi_due", "dpd", "principal_outstanding"}.issubset(schedule_columns)
     ):
         return CollectionsByDPDBucket(
             selected_month=selected_month,
@@ -291,23 +402,23 @@ def metric_4_collections_by_dpd(
             efficiency_rate_pct=[0.0] * 5,
         )
 
-    has_principal_collected = "principal_collected" in collection_columns
-    has_interest_collected = "interest_collected" in collection_columns
-    has_amount_collected = "amount_collected" in collection_columns
+    has_principal_collected = "principal_collected" in schedule_columns
+    has_interest_collected = "interest_collected" in schedule_columns
+    has_amount_collected = "amount_collected" in schedule_columns
     if has_principal_collected or has_interest_collected:
         principal_expr = (
-            "COALESCE(c.principal_collected, 0)"
+            "COALESCE(s.principal_collected, 0)"
             if has_principal_collected
             else "0"
         )
         interest_expr = (
-            "COALESCE(c.interest_collected, 0)"
+            "COALESCE(s.interest_collected, 0)"
             if has_interest_collected
             else "0"
         )
         collected_sum_expr = f"{principal_expr} + {interest_expr}"
     elif has_amount_collected:
-        collected_sum_expr = "COALESCE(c.amount_collected, 0)"
+        collected_sum_expr = "COALESCE(s.amount_collected, 0)"
     else:
         return CollectionsByDPDBucket(
             selected_month=selected_month,
@@ -317,34 +428,48 @@ def metric_4_collections_by_dpd(
             efficiency_rate_pct=[0.0] * 5,
         )
 
+    start_bucket_expr = _canonical_bucket_case(dpd_expr="s_prev.dpd", bucket_expr="s_prev.dpd_bucket")
+
     sql = f"""
-        WITH starting_bucket AS (
-            SELECT loan_id, dpd_bucket AS start_bucket
-            FROM loans_clean
-            WHERE snapshot_date::DATE = '{prior_snap}'::DATE
-        ),
-        emi AS (
-            SELECT s.loan_id, SUM(s.emi_due) AS emi_due
-            FROM schedule_clean s
-            WHERE DATE_TRUNC('month', s.due_date) = DATE_TRUNC('month', '{selected_month}-01'::DATE)
-            GROUP BY s.loan_id
-        ),
-        coll AS (
+        WITH loan_master AS (
             SELECT
-                c.loan_id,
-                SUM({collected_sum_expr}) AS collected
-            FROM collections_clean c
-            WHERE DATE_TRUNC('month', c.actual_payment_date) = DATE_TRUNC('month', '{selected_month}-01'::DATE)
-            GROUP BY c.loan_id
+                loan_id,
+                MAX(product_type) AS product_type,
+                MAX(region) AS region,
+                MAX(city) AS city
+            FROM loans_clean
+            GROUP BY loan_id
+        ),
+        starting_bucket AS (
+            SELECT
+                s_prev.loan_id,
+                {start_bucket_expr} AS start_bucket
+            FROM schedule_clean s_prev
+            WHERE STRFTIME(DATE_TRUNC('month', s_prev.due_date), '%Y-%m') = '{prior_month}'
+        ),
+        current_month AS (
+            SELECT
+                s.loan_id,
+                SUM(COALESCE(s.emi_due, 0)) AS emi_due,
+                SUM(
+                    CASE
+                        WHEN s.actual_payment_date IS NOT NULL
+                         AND STRFTIME(DATE_TRUNC('month', CAST(s.actual_payment_date AS DATE)), '%Y-%m') = '{selected_month}'
+                        THEN {collected_sum_expr}
+                        ELSE 0
+                    END
+                ) AS collected
+            FROM schedule_clean s
+            WHERE STRFTIME(DATE_TRUNC('month', s.due_date), '%Y-%m') = '{selected_month}'
+            GROUP BY s.loan_id
         )
-        SELECT sb.start_bucket,
-               SUM(COALESCE(e.emi_due, 0))  AS total_emi,
-               SUM(COALESCE(c.collected, 0)) AS total_collected
+        SELECT
+               sb.start_bucket,
+               SUM(COALESCE(cm.emi_due, 0)) AS total_emi,
+               SUM(COALESCE(cm.collected, 0)) AS total_collected
         FROM starting_bucket sb
-        JOIN loans_clean l_prior ON sb.loan_id = l_prior.loan_id
-          AND l_prior.snapshot_date::DATE = '{prior_snap}'::DATE
-        LEFT JOIN emi  e ON sb.loan_id = e.loan_id
-        LEFT JOIN coll c ON sb.loan_id = c.loan_id
+        JOIN loan_master l ON sb.loan_id = l.loan_id
+        LEFT JOIN current_month cm ON sb.loan_id = cm.loan_id
         WHERE 1=1 {loan_filt}
         GROUP BY sb.start_bucket
     """
@@ -376,7 +501,7 @@ def metric_4_collections_by_dpd_all_months(
     city: str | None = None,
 ) -> dict:
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-    if "schedule_clean" not in tables or "collections_clean" not in tables:
+    if "schedule_clean" not in tables:
         return {
             "available_months": [],
             "default_month": None,
@@ -384,10 +509,8 @@ def metric_4_collections_by_dpd_all_months(
         }
 
     schedule_columns = _table_columns(con, "schedule_clean")
-    collection_columns = _table_columns(con, "collections_clean")
     if (
-        not {"loan_id", "due_date", "emi_due"}.issubset(schedule_columns)
-        or not {"loan_id", "actual_payment_date"}.issubset(collection_columns)
+        not {"loan_id", "due_date", "emi_due", "dpd", "principal_outstanding"}.issubset(schedule_columns)
     ):
         return {
             "available_months": [],
@@ -395,30 +518,8 @@ def metric_4_collections_by_dpd_all_months(
             "series": {},
         }
 
-    months_sql = """
-        WITH valid_schedule_months AS (
-            SELECT
-                DATE_TRUNC('month', due_date)::DATE AS month_start,
-                SUM(COALESCE(emi_due, 0)) AS total_emi_due
-            FROM schedule_clean
-            WHERE due_date IS NOT NULL
-            GROUP BY 1
-        )
-        SELECT STRFTIME(month_start, '%Y-%m') AS selected_month
-        FROM valid_schedule_months
-        WHERE total_emi_due > 0
-          AND EXISTS (
-            SELECT 1
-            FROM loans_clean l
-            WHERE l.snapshot_date::DATE < valid_schedule_months.month_start
-        )
-        ORDER BY 1
-    """
-    candidate_months = [
-        row[0]
-        for row in con.execute(months_sql).fetchall()
-        if row[0]
-    ]
+    ordered_months = _ordered_history_periods(con)
+    candidate_months = ordered_months[1:]
     series = {}
     available_months = []
     for month in candidate_months:
@@ -453,6 +554,39 @@ def _build_transition_df(
     filter_clause: str = "",
 ) -> pd.DataFrame:
     """Return a DataFrame with (loan_id, start_bucket, end_bucket, start_pos)."""
+    history_table = _month_panel_source(con)
+    if history_table:
+        start_period_expr = _month_panel_period_expr("s", history_table)
+        end_period_expr = _month_panel_period_expr("e", history_table)
+        start_bucket_expr = _month_panel_bucket_expr("s")
+        end_bucket_expr = _month_panel_bucket_expr("e")
+        sql = f"""
+            WITH loan_master AS (
+                SELECT
+                    loan_id,
+                    MAX(product_type) AS product_type,
+                    MAX(region) AS region,
+                    MAX(city) AS city
+                FROM loans_clean
+                GROUP BY loan_id
+            )
+            SELECT
+                s.loan_id AS loan_id,
+                {start_bucket_expr} AS start_bucket,
+                {end_bucket_expr} AS end_bucket,
+                s.principal_outstanding AS start_pos
+            FROM {history_table} s
+            JOIN {history_table} e
+              ON s.loan_id = e.loan_id
+            JOIN loan_master l
+              ON s.loan_id = l.loan_id
+            WHERE {start_period_expr} = '{start_snap}'
+              AND {end_period_expr} = '{end_snap}'
+              AND COALESCE(s.principal_outstanding, 0) > 0
+              {filter_clause}
+        """
+        return con.execute(sql).df()
+
     sql = f"""
         SELECT
             s.loan_id,
@@ -512,10 +646,13 @@ def _matrix_to_result(
 
 
 def _get_ordered_snapshots(con: duckdb.DuckDBPyConnection) -> list[str]:
+    periods = _ordered_history_periods(con)
+    if periods:
+        return periods
     rows = con.execute(
-        "SELECT DISTINCT snapshot_date::VARCHAR FROM loans_clean ORDER BY 1"
+        "SELECT DISTINCT STRFTIME(snapshot_date, '%Y-%m') FROM loans_clean ORDER BY 1"
     ).fetchall()
-    return [r[0] for r in rows]
+    return [r[0] for r in rows if r[0]]
 
 
 def get_transition_snapshot_options(
@@ -529,10 +666,9 @@ def get_transition_snapshot_options(
     monthly = snaps[1:]
     quarterly = []
     for snap in snaps:
-        ts = pd.Timestamp(snap)
-        if ts.month in (3, 6, 9, 12):
-            prior_q_end = (ts.to_period("Q") - 1).end_time.normalize()
-            if any(pd.Timestamp(s).normalize() == prior_q_end for s in snaps):
+        if snap == _quarter_end_period_key(snap):
+            prior_q_end = _previous_quarter_end_period_key(snap)
+            if prior_q_end in snaps:
                 quarterly.append(snap)
 
     return {
@@ -587,7 +723,8 @@ def _compute_transition_matrices(
     Computes M5, M6, M7, M8 for a given window_type and end snapshot.
     window_type: "monthly" | "quarterly" | "n_month_avg"
     """
-    filt = _filter_clause(product_type, region, city)
+    selected_end = _normalize_period_key(selected_end) or selected_end
+    filt = _filter_clause(product_type, region, city, table_alias="l")
     snaps = _get_ordered_snapshots(con)
 
     if len(snaps) < 2:
@@ -602,13 +739,8 @@ def _compute_transition_matrices(
         )
 
     if window_type == "quarterly":
-        end_dt = pd.Timestamp(selected_end)
-        prior_q_end = (end_dt.to_period("Q") - 1).end_time.normalize()
-        matching_prior = [
-            s for s in snaps
-            if pd.Timestamp(s).normalize() == prior_q_end
-        ]
-        if not matching_prior:
+        prior_q_end = _previous_quarter_end_period_key(selected_end)
+        if not prior_q_end or prior_q_end not in snaps:
             empty = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
             args = dict(
                 start_label="N/A",
@@ -622,7 +754,7 @@ def _compute_transition_matrices(
                 _matrix_to_result(empty, **args, matrix_type="count"),
                 _matrix_to_result(empty, **args, matrix_type="count_pct"),
             )
-        start_snap = matching_prior[0]
+        start_snap = prior_q_end
         pairs = [(start_snap, selected_end)]
 
     elif window_type == "n_month_avg":

@@ -12,6 +12,7 @@ if str(root_dir) not in sys.path:
 
 from tools.metric_engine import (
     get_transition_snapshot_options,
+    metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
 )
 
@@ -264,6 +265,30 @@ def display_metric_4(data: dict) -> None:
     st.altair_chart(chart, use_container_width=True)
 
 
+def display_metric_4_interactive(
+    db_path: Path | None,
+    fallback_data: dict,
+) -> None:
+    if not db_path or not db_path.exists():
+        display_metric_4(fallback_data)
+        return
+
+    con = None
+    try:
+        con = duckdb.connect(str(db_path), read_only=True)
+        available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "schedule_clean" not in available_tables:
+            display_metric_4(fallback_data)
+            return
+        live_data = metric_4_collections_by_dpd_all_months(con)
+        display_metric_4(live_data if live_data.get("available_months") else fallback_data)
+    except Exception:
+        display_metric_4(fallback_data)
+    finally:
+        if con is not None:
+            con.close()
+
+
 def _format_snapshot_label(label: str | None) -> str:
     if not label or label == "N/A":
         return "N/A"
@@ -397,6 +422,10 @@ def display_metric_5_interactive(
     con = None
     try:
         con = duckdb.connect(str(db_path), read_only=True)
+        available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "loans_clean" not in available_tables:
+            display_metric_5(fallback_data)
+            return
         snapshot_options = get_transition_snapshot_options(con)
 
         monthly_options = snapshot_options.get("monthly", [])
@@ -471,8 +500,7 @@ def display_metric_5_interactive(
             averaging_window_months=averaging_window_months,
         )
         display_metric_5(dict(m5_live))
-    except Exception as exc:
-        st.warning(f"Could not render interactive Metric 5 controls: {exc}")
+    except Exception:
         display_metric_5(fallback_data)
     finally:
         if con is not None:
@@ -502,12 +530,13 @@ def display_metrics_container(
 
     m1_dict = {
         "Principal Outstanding": f"INR {m1.get('principal_outstanding_cr', 0)} Cr.",
-        "Interest Outstanding": f"INR {m1.get('interesting_outstanding_cr', 0)} Cr.",
-        "Number of Active Loans": m1.get('n_active_loans', 0),
-        "Weighted Avg. Interest Rate": m1.get('weighted_avg_interest_rate_pct', 0),
-        "Weighted Avg. Tenor": m1.get('weighted_avg_interest_rate_pct', 0),
+        "Interest Outstanding": f"INR {m1.get('interest_outstanding_cr', 0)} Cr.",
+        "Number of Active Loans": f"{m1.get('n_active_loans', 0)}",
+        "Weighted Avg. Interest Rate": f"{m1.get('weighted_avg_interest_rate_pct', 0)} %",
+        "Weighted Avg. Tenor": f"{m1.get('weighted_avg_tenor_months', 0)} months",
     }
     m1_table = pd.DataFrame({"Metrics": m1_dict.keys(), "Values": m1_dict.values()})
+    m1_table["Values"] = m1_table["Values"].astype(str)
 
     st.table(m1_table)
 
@@ -555,16 +584,20 @@ def display_metrics_container(
     st.markdown("---")
     st.markdown("## Collections Efficiency by DPD Bucket")
     if m4:
-        display_metric_4(m4)
+        display_metric_4_interactive(
+            session_path / "portfolio.duckdb" if session_path else None,
+            m4,
+        )
     elif m4_latest and "buckets" in m4_latest:
-        display_metric_4(
+        display_metric_4_interactive(
+            session_path / "portfolio.duckdb" if session_path else None,
             {
                 "available_months": [m4_latest.get("selected_month")],
                 "default_month": m4_latest.get("selected_month"),
                 "series": {
                     m4_latest.get("selected_month"): m4_latest,
                 },
-            }
+            },
         )
     else:
         st.info("No data available.")

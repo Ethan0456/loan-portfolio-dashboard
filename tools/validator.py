@@ -220,12 +220,12 @@ def run_validation(
         f"Snapshots: {len(snapshot_dates)}"
     )
 
-    # --- 10. Re-register cleaned tables ---
-    con.register("loans_clean", loan_df)
+    # --- 10. Persist cleaned tables into DuckDB for downstream sessions/UI ---
+    _persist_clean_table(con, "loans_clean", loan_df)
     if coll_df is not None:
-        con.register("collections_clean", coll_df)
+        _persist_clean_table(con, "collections_clean", coll_df)
     if sched_df is not None:
-        con.register("schedule_clean", sched_df)
+        _persist_clean_table(con, "schedule_clean", sched_df)
 
     return report
 
@@ -266,6 +266,27 @@ def _find_table(
             best_table = tname
 
     return best_table if best_score > 0 else None
+
+
+def _persist_clean_table(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    df: pd.DataFrame,
+) -> None:
+    """
+    Materialise a cleaned pandas DataFrame as a real DuckDB table.
+
+    `con.register(...)` creates a connection-local view only, which disappears
+    when the pipeline connection closes. The interactive dashboard opens a new
+    DuckDB connection later, so these cleaned tables must be persisted.
+    """
+    temp_view = f"__tmp_{table_name}"
+    con.register(temp_view, df)
+    try:
+        con.execute(f"DROP TABLE IF EXISTS {table_name}")
+        con.execute(f"CREATE TABLE {table_name} AS SELECT * FROM {temp_view}")
+    finally:
+        con.unregister(temp_view)
 
 
 # Known aliases for snapshot_date across different loan tape formats
