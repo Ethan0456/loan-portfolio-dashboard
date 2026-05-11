@@ -851,6 +851,8 @@ def metric_9_cohort_repayment(
 ) -> CohortRepaymentRate:
     filt = _filter_clause(product_type, region, city)
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    has_schedule_table = has_schedule and "schedule_clean" in tables
+    schedule_columns = _table_columns(con, "schedule_clean") if has_schedule_table else set()
     has_coll = "collections_clean" in tables
     collection_columns = _table_columns(con, "collections_clean") if has_coll else set()
 
@@ -870,39 +872,75 @@ def metric_9_cohort_repayment(
 
     if (
         disb_df.empty
-        or not has_coll
-        or not {"loan_id", "actual_payment_date", "principal_collected"}.issubset(collection_columns)
     ):
         return CohortRepaymentRate(
             cohorts=[], mob_axis=[], repayment_rates={},
             target_curve=None, has_target_curve=False,
         )
 
-    # 9.2 — Cumulative principal collected by cohort + MOB
-    sql_coll = f"""
-        WITH loan_master AS (
-            SELECT loan_id, MAX(cohort_month) AS cohort_month
-            FROM loans_clean
-            WHERE cohort_month IS NOT NULL {filt}
-            GROUP BY loan_id
+    payment_df = pd.DataFrame(columns=["cohort_month", "mob", "principal_collected"])
+    if {"loan_id", "actual_payment_date", "principal_collected"}.issubset(schedule_columns):
+        sql_payments = f"""
+            WITH loan_master AS (
+                SELECT loan_id, MAX(cohort_month) AS cohort_month
+                FROM loans_clean
+                WHERE cohort_month IS NOT NULL {filt}
+                GROUP BY loan_id
+            )
+            SELECT
+                l.cohort_month,
+                DATE_DIFF(
+                    'month',
+                    STRPTIME(l.cohort_month, '%Y-%m'),
+                    DATE_TRUNC('month', CAST(s.actual_payment_date AS DATE))
+                ) AS mob,
+                SUM(COALESCE(s.principal_collected, 0)) AS principal_collected
+            FROM schedule_clean s
+            JOIN loan_master l ON s.loan_id = l.loan_id
+            WHERE s.actual_payment_date IS NOT NULL
+            GROUP BY l.cohort_month, mob
+            ORDER BY l.cohort_month, mob
+        """
+        payment_df = con.execute(sql_payments).df()
+    elif has_coll and {"loan_id", "actual_payment_date", "principal_collected"}.issubset(collection_columns):
+        sql_payments = f"""
+            WITH loan_master AS (
+                SELECT loan_id, MAX(cohort_month) AS cohort_month
+                FROM loans_clean
+                WHERE cohort_month IS NOT NULL {filt}
+                GROUP BY loan_id
+            )
+            SELECT
+                l.cohort_month,
+                DATE_DIFF(
+                    'month',
+                    STRPTIME(l.cohort_month, '%Y-%m'),
+                    DATE_TRUNC('month', CAST(c.actual_payment_date AS DATE))
+                ) AS mob,
+                SUM(COALESCE(c.principal_collected, 0)) AS principal_collected
+            FROM collections_clean c
+            JOIN loan_master l ON c.loan_id = l.loan_id
+            WHERE c.actual_payment_date IS NOT NULL
+            GROUP BY l.cohort_month, mob
+            ORDER BY l.cohort_month, mob
+        """
+        payment_df = con.execute(sql_payments).df()
+
+    if payment_df.empty:
+        return CohortRepaymentRate(
+            cohorts=[], mob_axis=[], repayment_rates={},
+            target_curve=None, has_target_curve=False,
         )
-        SELECT
-            l.cohort_month,
-            DATE_DIFF('month',
-                STRPTIME(l.cohort_month, '%Y-%m'),
-                DATE_TRUNC('month', c.actual_payment_date)
-            ) AS mob,
-            SUM(c.principal_collected) AS principal_collected
-        FROM collections_clean c
-        JOIN loan_master l ON c.loan_id = l.loan_id
-        WHERE c.actual_payment_date IS NOT NULL
-        GROUP BY l.cohort_month, mob
-        ORDER BY l.cohort_month, mob
-    """
-    coll_df = con.execute(sql_coll).df()
+
+    payment_df = payment_df[payment_df["mob"] >= 1].copy()
+    if payment_df.empty:
+        return CohortRepaymentRate(
+            cohorts=[], mob_axis=[], repayment_rates={},
+            target_curve=None, has_target_curve=False,
+        )
 
     # Merge disbursed totals
-    merged = coll_df.merge(disb_df, on="cohort_month", how="left")
+    merged = payment_df.merge(disb_df, on="cohort_month", how="left")
 
     # Cumulative sum per cohort
     merged = merged.sort_values(["cohort_month", "mob"])
@@ -913,7 +951,7 @@ def metric_9_cohort_repayment(
 
     cohorts = sorted(merged["cohort_month"].unique().tolist())
     max_mob = int(merged["mob"].max()) if not merged.empty else 0
-    mob_axis = list(range(0, max_mob + 1))
+    mob_axis = list(range(1, max_mob + 1))
 
     repayment_rates: dict[str, list[float]] = {}
     for cohort in cohorts:
@@ -922,15 +960,13 @@ def metric_9_cohort_repayment(
         for m in mob_axis:
             if m in c_df.index:
                 rates.append(round(float(c_df.loc[m, "repayment_rate"]), 2))
-            elif m == 0:
-                rates.append(0.0)
             else:
                 rates.append(None)   # type: ignore[arg-type]
         repayment_rates[cohort] = rates
 
     # 9.3 — Target curve (medium dataset: from schedule_clean)
     target_curve = None
-    if has_schedule and "schedule_clean" in tables:
+    if has_schedule_table and "principal_component_scheduled" in schedule_columns:
         sql_target = f"""
             WITH loan_master AS (
                 SELECT loan_id, MAX(cohort_month) AS cohort_month, MAX(principal_disbursed) AS principal_disbursed
@@ -943,7 +979,8 @@ def metric_9_cohort_repayment(
                     STRPTIME(l.cohort_month, '%Y-%m'),
                     DATE_TRUNC('month', s.due_date)
                 ) AS mob,
-                SUM(s.scheduled_principal) / NULLIF((SELECT SUM(principal_disbursed) FROM loan_master), 0) * 100
+                SUM(COALESCE(s.principal_component_scheduled, 0))
+                    / NULLIF((SELECT SUM(principal_disbursed) FROM loan_master), 0) * 100
                     AS scheduled_rate
             FROM schedule_clean s
             JOIN loan_master l ON s.loan_id = l.loan_id
@@ -952,6 +989,7 @@ def metric_9_cohort_repayment(
         """
         try:
             t_df = con.execute(sql_target).df()
+            t_df = t_df[t_df["mob"] >= 1].copy()
             t_map = dict(zip(t_df["mob"], t_df["scheduled_rate"].cumsum()))
             target_curve = [round(float(t_map.get(m, 0)), 2) for m in mob_axis]
         except Exception:

@@ -14,6 +14,7 @@ from tools.metric_engine import (
     get_transition_snapshot_options,
     metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
+    metric_9_cohort_repayment,
 )
 
 
@@ -413,6 +414,51 @@ def _quarter_label(snapshot_label: str) -> str:
     return f"Q{quarter}-{parsed.year}"
 
 
+@st.cache_data(show_spinner=False)
+def _get_transition_snapshot_options_cached(
+    db_path_str: str,
+    db_mtime: float,
+) -> dict[str, list[str]]:
+    con = duckdb.connect(db_path_str, read_only=True)
+    try:
+        return get_transition_snapshot_options(con)
+    finally:
+        con.close()
+
+
+@st.cache_data(show_spinner=False)
+def _compute_transition_matrices_cached(
+    db_path_str: str,
+    db_mtime: float,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int,
+) -> tuple[dict, dict, dict, dict]:
+    con = duckdb.connect(db_path_str, read_only=True)
+    try:
+        m5, m6, m7, m8 = metric_5_to_8_transition(
+            con,
+            window_type=window_type,
+            selected_end=selected_end,
+            averaging_window_months=averaging_window_months,
+        )
+        return dict(m5), dict(m6), dict(m7), dict(m8)
+    finally:
+        con.close()
+
+
+@st.cache_data(show_spinner=False)
+def _compute_metric_9_cached(
+    db_path_str: str,
+    db_mtime: float,
+) -> dict:
+    con = duckdb.connect(db_path_str, read_only=True)
+    try:
+        return dict(metric_9_cohort_repayment(con, has_schedule=True))
+    finally:
+        con.close()
+
+
 def display_metric_5(data: dict) -> None:
     _display_transition_matrix(
         data,
@@ -445,6 +491,128 @@ def display_metric_7(data: dict) -> None:
             "Values are loan counts."
         ),
     )
+
+
+def display_metric_8(data: dict) -> None:
+    _display_transition_matrix(
+        data,
+        value_format="{:.1f}%",
+        value_caption=(
+            "Rows show starting DPD bucket, columns show ending DPD bucket. "
+            "Values are percentage of starting loan count."
+        ),
+    )
+
+
+def display_metric_9(data: dict) -> None:
+    cohorts = data.get("cohorts", [])
+    mob_axis = data.get("mob_axis", [])
+    repayment_rates = data.get("repayment_rates", {})
+
+    if not cohorts or not mob_axis or not repayment_rates:
+        st.info("Metric 9 is unavailable for this dataset.")
+        return
+
+    default_cohorts = cohorts[-6:] if len(cohorts) > 6 else cohorts
+    selected_cohorts = st.multiselect(
+        "Cohorts to Display",
+        options=cohorts,
+        default=default_cohorts,
+        format_func=_format_month_label,
+        key="metric_9_cohort_selector",
+    )
+
+    if not selected_cohorts:
+        st.info("Select at least one cohort to display the chart.")
+        return
+
+    cohort_rows: list[dict] = []
+    for cohort in selected_cohorts:
+        rates = repayment_rates.get(cohort, [])
+        for mob, rate in zip(mob_axis, rates):
+            if rate is None:
+                continue
+            cohort_rows.append(
+                {
+                    "MOB": mob,
+                    "Repayment Rate (%)": float(rate),
+                    "Series": _format_month_label(cohort),
+                }
+            )
+
+    if not cohort_rows:
+        st.info("No repayment data available for the selected cohorts.")
+        return
+
+    cohort_df = pd.DataFrame(cohort_rows)
+
+    line_chart = (
+        alt.Chart(cohort_df)
+        .mark_line(point=True, strokeWidth=3)
+        .encode(
+            x=alt.X("MOB:Q", title="Month on Book (MOB)"),
+            y=alt.Y("Repayment Rate (%):Q", title="Cumulative Principal Repayment Rate (%)"),
+            color=alt.Color("Series:N", title="Cohort"),
+            tooltip=[
+                alt.Tooltip("Series:N", title="Cohort"),
+                alt.Tooltip("MOB:Q", format=".0f"),
+                alt.Tooltip("Repayment Rate (%):Q", format=".2f"),
+            ],
+        )
+        .properties(height=420)
+    )
+
+    chart = line_chart
+    target_curve = data.get("target_curve")
+    if data.get("has_target_curve") and target_curve:
+        target_df = pd.DataFrame(
+            {
+                "MOB": mob_axis,
+                "Repayment Rate (%)": target_curve,
+            }
+        )
+        target_line = (
+            alt.Chart(target_df)
+            .mark_line(strokeDash=[8, 4], color="#6B7280", strokeWidth=3)
+            .encode(
+                x=alt.X("MOB:Q"),
+                y=alt.Y("Repayment Rate (%):Q"),
+                tooltip=[
+                    alt.Tooltip("MOB:Q", format=".0f"),
+                    alt.Tooltip("Repayment Rate (%):Q", format=".2f", title="Target Rate (%)"),
+                ],
+            )
+        )
+        chart = alt.layer(line_chart, target_line)
+        st.caption("Dashed line shows the target repayment curve from the amortisation schedule.")
+
+    st.altair_chart(chart, use_container_width=True)
+
+
+def display_metric_9_interactive(
+    db_path: Path | None,
+    fallback_data: dict,
+) -> None:
+    if not db_path or not db_path.exists():
+        display_metric_9(fallback_data)
+        return
+
+    con = None
+    try:
+        db_path_str = str(db_path)
+        db_mtime = db_path.stat().st_mtime
+        con = duckdb.connect(db_path_str, read_only=True)
+        available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "loans_clean" not in available_tables:
+            display_metric_9(fallback_data)
+            return
+        live_data = _compute_metric_9_cached(db_path_str, db_mtime)
+        display_metric_9(live_data if live_data.get("cohorts") else fallback_data)
+    except Exception:
+        display_metric_9(fallback_data)
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _render_transition_controls(
@@ -521,64 +689,59 @@ def display_metrics_5_and_6_interactive(
     fallback_m5: dict,
     fallback_m6: dict,
     fallback_m7: dict,
+    fallback_m8: dict,
 ) -> None:
-    if not db_path or not db_path.exists():
-        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+    tab_labels = [
+        "Metric 5: INR Amount",
+        "Metric 6: % of POS",
+        "Metric 7: Loan Count",
+        "Metric 8: % of Loan Count",
+    ]
+
+    def _render_tabs(m5_data: dict, m6_data: dict, m7_data: dict, m8_data: dict) -> None:
+        tabs = st.tabs(tab_labels)
         with tabs[0]:
-            display_metric_5(fallback_m5)
+            display_metric_5(m5_data)
         with tabs[1]:
-            display_metric_6(fallback_m6)
+            display_metric_6(m6_data)
         with tabs[2]:
-            display_metric_7(fallback_m7)
+            display_metric_7(m7_data)
+        with tabs[3]:
+            display_metric_8(m8_data)
+
+    if not db_path or not db_path.exists():
+        _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
         return
 
     con = None
     try:
-        con = duckdb.connect(str(db_path), read_only=True)
+        db_path_str = str(db_path)
+        db_mtime = db_path.stat().st_mtime
+        con = duckdb.connect(db_path_str, read_only=True)
         available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
         if "loans_clean" not in available_tables:
-            tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
-            with tabs[0]:
-                display_metric_5(fallback_m5)
-            with tabs[1]:
-                display_metric_6(fallback_m6)
-            with tabs[2]:
-                display_metric_7(fallback_m7)
+            _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
             return
-        snapshot_options = get_transition_snapshot_options(con)
+        snapshot_options = _get_transition_snapshot_options_cached(
+            db_path_str,
+            db_mtime,
+        )
 
         window_type, selected_end, averaging_window_months = _render_transition_controls(snapshot_options)
         if not selected_end:
-            tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
-            with tabs[0]:
-                display_metric_5(fallback_m5)
-            with tabs[1]:
-                display_metric_6(fallback_m6)
-            with tabs[2]:
-                display_metric_7(fallback_m7)
+            _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
             return
 
-        m5_live, m6_live, m7_live, _ = metric_5_to_8_transition(
-            con,
-            window_type=window_type,
-            selected_end=selected_end,
-            averaging_window_months=averaging_window_months,
+        m5_live, m6_live, m7_live, m8_live = _compute_transition_matrices_cached(
+            db_path_str,
+            db_mtime,
+            window_type,
+            selected_end,
+            averaging_window_months,
         )
-        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
-        with tabs[0]:
-            display_metric_5(dict(m5_live))
-        with tabs[1]:
-            display_metric_6(dict(m6_live))
-        with tabs[2]:
-            display_metric_7(dict(m7_live))
+        _render_tabs(m5_live, m6_live, m7_live, m8_live)
     except Exception:
-        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
-        with tabs[0]:
-            display_metric_5(fallback_m5)
-        with tabs[1]:
-            display_metric_6(fallback_m6)
-        with tabs[2]:
-            display_metric_7(fallback_m7)
+        _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
     finally:
         if con is not None:
             con.close()
@@ -679,7 +842,7 @@ def display_metrics_container(
     else:
         st.info("No data available.")
 
-    # --- M5 + M6 + M7: Transition Matrices ---
+    # --- M5 + M6 + M7 + M8: Transition Matrices ---
     st.markdown("---")
     st.markdown("## Transition Matrices")
     display_metrics_5_and_6_interactive(
@@ -687,6 +850,15 @@ def display_metrics_container(
         m5,
         m6,
         m7,
+        m8,
+    )
+
+    # --- M9: Principal Repayment Rate by Cohort ---
+    st.markdown("---")
+    st.markdown("## Principal Repayment Rate by Cohort")
+    display_metric_9_interactive(
+        session_path / "portfolio.duckdb" if session_path else None,
+        m9,
     )
             
     # with col_d:
