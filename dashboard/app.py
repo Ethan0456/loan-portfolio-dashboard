@@ -26,6 +26,10 @@ def _move_log_if_exists(source: Path, destination: Path) -> None:
 
 st.set_page_config(page_title="Parse.ai Loan Analytics", layout="wide")
 st.title("Parse.ai Loan Portfolio Analytics Dashboard")
+st.warning(""" NOTE: The LLM models used are free, so they have high response times.
+
+To start a new session, select a model and upload some data in the sidebar, and then press Generate Loan Portfolio
+""")
 
 from dashboard.visualization_agent import generate_executive_summary
 
