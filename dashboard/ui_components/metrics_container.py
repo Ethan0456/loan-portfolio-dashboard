@@ -603,11 +603,28 @@ def display_metric_9_interactive(
         db_mtime = db_path.stat().st_mtime
         con = duckdb.connect(db_path_str, read_only=True)
         available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
-        if "loans_clean" not in available_tables:
-            display_metric_9(fallback_data)
+        required_tables = {"loans_clean", "schedule_clean"}
+        if not required_tables.issubset(available_tables):
+            st.warning(
+                "Metric 9 cannot be rendered for this session because the session database is incomplete. "
+                "This usually happens when the run failed partway through. Please switch to a successful session or rerun."
+            )
+            if fallback_data.get("cohorts"):
+                display_metric_9(fallback_data)
             return
         live_data = _compute_metric_9_cached(db_path_str, db_mtime)
-        display_metric_9(live_data if live_data.get("cohorts") else fallback_data)
+        if live_data.get("cohorts"):
+            display_metric_9(live_data)
+            return
+
+        if fallback_data.get("cohorts"):
+            display_metric_9(fallback_data)
+            return
+
+        st.info(
+            "Metric 9 is unavailable for this session because no usable cohort payment history was found "
+            "after validation."
+        )
     except Exception:
         display_metric_9(fallback_data)
     finally:
