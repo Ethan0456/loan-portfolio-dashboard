@@ -329,7 +329,12 @@ def _matrix_cell_style(
     )
 
 
-def display_metric_5(data: dict) -> None:
+def _display_transition_matrix(
+    data: dict,
+    *,
+    value_format: str,
+    value_caption: str,
+) -> None:
     if not data or "matrix" not in data or "buckets" not in data:
         st.info("No data available.")
         return
@@ -392,14 +397,11 @@ def display_metric_5(data: dict) -> None:
 
     styled_df = (
         display_df.style
-        .format("{:.2f}")
+        .format(value_format)
         .apply(_style_transition_matrix, axis=None)
     )
 
-    st.caption(
-        "Rows show starting DPD bucket, columns show ending DPD bucket. "
-        "Values are Principal Outstanding in INR Crore."
-    )
+    st.caption(value_caption)
     st.dataframe(styled_df, use_container_width=True)
 
 
@@ -411,12 +413,123 @@ def _quarter_label(snapshot_label: str) -> str:
     return f"Q{quarter}-{parsed.year}"
 
 
-def display_metric_5_interactive(
+def display_metric_5(data: dict) -> None:
+    _display_transition_matrix(
+        data,
+        value_format="{:.2f}",
+        value_caption=(
+            "Rows show starting DPD bucket, columns show ending DPD bucket. "
+            "Values are Principal Outstanding in INR Crore."
+        ),
+    )
+
+
+def display_metric_6(data: dict) -> None:
+    _display_transition_matrix(
+        data,
+        value_format="{:.1f}%",
+        value_caption=(
+            "Rows show starting DPD bucket, columns show ending DPD bucket. "
+            "Values are percentage of starting POS. Diagonal cells represent stabilisation rate."
+        ),
+    )
+
+
+def display_metric_7(data: dict) -> None:
+    is_avg_view = data.get("window_type") == "n_month_avg"
+    _display_transition_matrix(
+        data,
+        value_format="{:.1f}" if is_avg_view else "{:.0f}",
+        value_caption=(
+            "Rows show starting DPD bucket, columns show ending DPD bucket. "
+            "Values are loan counts."
+        ),
+    )
+
+
+def _render_transition_controls(
+    snapshot_options: dict[str, list[str]],
+) -> tuple[str, str | None, int]:
+    monthly_options = snapshot_options.get("monthly", [])
+    quarterly_options = snapshot_options.get("quarterly", [])
+    avg_options = monthly_options
+
+    if not monthly_options:
+        return ("monthly", None, 1)
+
+    window_type_label = st.radio(
+        "Time Window Type",
+        ["Monthly", "Quarterly", "N-Month Average"],
+        horizontal=True,
+        key="transition_window_type",
+    )
+
+    col_period, col_avg = st.columns([2, 1])
+    window_type = "monthly"
+    selected_end = monthly_options[-1]
+    averaging_window_months = 1
+
+    with col_period:
+        if window_type_label == "Quarterly":
+            if not quarterly_options:
+                st.info("Quarterly view is unavailable because there are not enough quarter-end snapshots.")
+                return ("quarterly", None, 1)
+            selected_end = st.selectbox(
+                "Period Selector",
+                options=quarterly_options,
+                format_func=_quarter_label,
+                index=len(quarterly_options) - 1,
+                key="transition_quarter_selector",
+            )
+            window_type = "quarterly"
+        elif window_type_label == "N-Month Average":
+            selected_end = st.selectbox(
+                "Period Selector",
+                options=avg_options,
+                format_func=_format_snapshot_label,
+                index=len(avg_options) - 1,
+                key="transition_avg_period_selector",
+            )
+            window_type = "n_month_avg"
+        else:
+            selected_end = st.selectbox(
+                "Period Selector",
+                options=monthly_options,
+                format_func=_format_snapshot_label,
+                index=len(monthly_options) - 1,
+                key="transition_month_selector",
+            )
+
+    with col_avg:
+        if window_type_label == "N-Month Average":
+            max_window = min(12, len(avg_options))
+            averaging_window_months = st.selectbox(
+                "Averaging Window",
+                options=[n for n in (3, 6, 12) if n <= max_window] or list(range(1, max_window + 1)),
+                index=0,
+                key="transition_avg_window_selector",
+            )
+        else:
+            st.markdown("**Averaging Window**")
+            st.caption("Not applicable")
+
+    return (window_type, selected_end, averaging_window_months)
+
+
+def display_metrics_5_and_6_interactive(
     db_path: Path | None,
-    fallback_data: dict,
+    fallback_m5: dict,
+    fallback_m6: dict,
+    fallback_m7: dict,
 ) -> None:
     if not db_path or not db_path.exists():
-        display_metric_5(fallback_data)
+        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+        with tabs[0]:
+            display_metric_5(fallback_m5)
+        with tabs[1]:
+            display_metric_6(fallback_m6)
+        with tabs[2]:
+            display_metric_7(fallback_m7)
         return
 
     con = None
@@ -424,84 +537,48 @@ def display_metric_5_interactive(
         con = duckdb.connect(str(db_path), read_only=True)
         available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
         if "loans_clean" not in available_tables:
-            display_metric_5(fallback_data)
+            tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+            with tabs[0]:
+                display_metric_5(fallback_m5)
+            with tabs[1]:
+                display_metric_6(fallback_m6)
+            with tabs[2]:
+                display_metric_7(fallback_m7)
             return
         snapshot_options = get_transition_snapshot_options(con)
 
-        monthly_options = snapshot_options.get("monthly", [])
-        quarterly_options = snapshot_options.get("quarterly", [])
-        avg_options = monthly_options
-
-        if not monthly_options:
-            display_metric_5(fallback_data)
+        window_type, selected_end, averaging_window_months = _render_transition_controls(snapshot_options)
+        if not selected_end:
+            tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+            with tabs[0]:
+                display_metric_5(fallback_m5)
+            with tabs[1]:
+                display_metric_6(fallback_m6)
+            with tabs[2]:
+                display_metric_7(fallback_m7)
             return
 
-        window_type_label = st.radio(
-            "Time Window Type",
-            ["Monthly", "Quarterly", "N-Month Average"],
-            horizontal=True,
-            key="m5_window_type",
-        )
-
-        col_period, col_avg = st.columns([2, 1])
-
-        with col_period:
-            if window_type_label == "Quarterly":
-                if not quarterly_options:
-                    st.info("Quarterly view is unavailable because there are not enough quarter-end snapshots.")
-                    display_metric_5(fallback_data)
-                    return
-                selected_end = st.selectbox(
-                    "Period Selector",
-                    options=quarterly_options,
-                    format_func=_quarter_label,
-                    key="m5_quarter_selector",
-                )
-                window_type = "quarterly"
-                averaging_window_months = 1
-            elif window_type_label == "N-Month Average":
-                selected_end = st.selectbox(
-                    "Period Selector",
-                    options=avg_options,
-                    format_func=_format_snapshot_label,
-                    index=len(avg_options) - 1,
-                    key="m5_avg_period_selector",
-                )
-                window_type = "n_month_avg"
-            else:
-                selected_end = st.selectbox(
-                    "Period Selector",
-                    options=monthly_options,
-                    format_func=_format_snapshot_label,
-                    index=len(monthly_options) - 1,
-                    key="m5_month_selector",
-                )
-                window_type = "monthly"
-                averaging_window_months = 1
-
-        with col_avg:
-            if window_type_label == "N-Month Average":
-                max_window = min(12, len(avg_options))
-                default_window = 3 if max_window >= 3 else max_window
-                averaging_window_months = st.selectbox(
-                    "Averaging Window",
-                    options=[n for n in (3, 6, 12) if n <= max_window] or list(range(1, max_window + 1)),
-                    index=0,
-                    key="m5_avg_window_selector",
-                )
-            else:
-                st.markdown("**Averaging Window**")
-                st.caption("Not applicable")
-
-        m5_live, _, _, _ = metric_5_to_8_transition(
+        m5_live, m6_live, m7_live, _ = metric_5_to_8_transition(
             con,
             window_type=window_type,
             selected_end=selected_end,
             averaging_window_months=averaging_window_months,
         )
-        display_metric_5(dict(m5_live))
+        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+        with tabs[0]:
+            display_metric_5(dict(m5_live))
+        with tabs[1]:
+            display_metric_6(dict(m6_live))
+        with tabs[2]:
+            display_metric_7(dict(m7_live))
     except Exception:
-        display_metric_5(fallback_data)
+        tabs = st.tabs(["Metric 5: INR Amount", "Metric 6: % of POS", "Metric 7: Loan Count"])
+        with tabs[0]:
+            display_metric_5(fallback_m5)
+        with tabs[1]:
+            display_metric_6(fallback_m6)
+        with tabs[2]:
+            display_metric_7(fallback_m7)
     finally:
         if con is not None:
             con.close()
@@ -602,12 +679,14 @@ def display_metrics_container(
     else:
         st.info("No data available.")
 
-    # --- M5: POS Transition Matrix (INR Amount) ---
+    # --- M5 + M6 + M7: Transition Matrices ---
     st.markdown("---")
-    st.markdown("## POS Transition Matrix (INR Amount)")
-    display_metric_5_interactive(
+    st.markdown("## Transition Matrices")
+    display_metrics_5_and_6_interactive(
         session_path / "portfolio.duckdb" if session_path else None,
         m5,
+        m6,
+        m7,
     )
             
     # with col_d:
