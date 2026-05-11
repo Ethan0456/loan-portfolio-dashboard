@@ -14,6 +14,7 @@ from datetime import datetime
 import asyncio
 
 from tools.logger import get_logger
+from dashboard.ui_components.metrics_container import display_metrics_container
 
 logger = get_logger(name="StreamlitUI")
 
@@ -247,69 +248,7 @@ if not is_new and session_path.exists():
                         st.error(f"Could not generate summary: {e}")
                         
         with metrics_container:
-            st.markdown("---")
-            st.markdown("### Portfolio Metrics")
-            import pandas as pd
-            
-            # --- M1: Portfolio Snapshot ---
-            m1 = metrics.get("m1", {})
-            m2 = metrics.get("m2", {})
-            
-            st.subheader("M1: Portfolio Snapshot")
-            col1, col2, col3, col4 = st.columns(4)
-            col1.metric("Total Outstanding", f"${m1.get('principal_outstanding_cr', 0):,.2f}")
-            col2.metric("Active Loans", f"{m1.get('n_active_loans', 0):,}")
-            col3.metric("WAVG Interest Rate", f"{m1.get('weighted_avg_interest_rate_pct', 0)}%")
-            
-            m2_pos = m2.get("pos_cr", [])
-            npl_ratio = (m2_pos[-1] / sum(m2_pos) * 100) if m2_pos and sum(m2_pos) > 0 else 0
-            col4.metric("NPL Ratio (>90 DPD)", f"{npl_ratio:.2f}%")
-            
-            st.markdown("---")
-            col_a, col_b = st.columns(2)
-            
-            with col_a:
-                st.subheader("M2: Portfolio by DPD Bucket")
-                if m2 and "buckets" in m2 and "pos_cr" in m2:
-                    df_m2 = pd.DataFrame({"DPD Bucket": m2["buckets"], "Outstanding Balance": m2["pos_cr"]})
-                    st.bar_chart(data=df_m2, x="DPD Bucket", y="Outstanding Balance")
-                    
-            with col_b:
-                st.subheader("M3: Collection Efficiency (Monthly)")
-                m3 = metrics.get("m3_monthly", {})
-                if m3 and "periods" in m3 and "efficiency_rate_pct" in m3:
-                    df_m3 = pd.DataFrame({"Month": m3["periods"], "Efficiency %": m3["efficiency_rate_pct"]})
-                    st.line_chart(data=df_m3, x="Month", y="Efficiency %")
-            
-            st.markdown("---")
-            col_c, col_d = st.columns(2)
-            
-            with col_c:
-                st.subheader("M4: Collection Efficiency by DPD")
-                m4 = metrics.get("m4_latest", {})
-                if m4 and "buckets" in m4 and "efficiency_rate_pct" in m4:
-                    df_m4 = pd.DataFrame({"DPD Bucket": m4["buckets"], "Efficiency %": m4["efficiency_rate_pct"]})
-                    st.bar_chart(data=df_m4, x="DPD Bucket", y="Efficiency %")
-                    
-            with col_d:
-                st.subheader("M9: Repayment Cohorts (Target Curve)")
-                m9 = metrics.get("m9", {})
-                if m9 and "target_curve" in m9:
-                    df_m9 = pd.DataFrame({"MOB": m9.get("mob_axis", []), "Repayment %": m9["target_curve"]})
-                    st.line_chart(data=df_m9, x="MOB", y="Repayment %")
-                        
-            st.markdown("---")
-            st.subheader("Roll Rate Transition Matrices")
-            tm_tabs = st.tabs(["M5: POS (Value)", "M6: POS (%)", "M7: Loan Count", "M8: Loan Count (%)"])
-            
-            for tab, m_key in zip(tm_tabs, ["m5", "m6", "m7", "m8"]):
-                with tab:
-                    m_data = metrics.get(m_key, {})
-                    if m_data and "matrix" in m_data:
-                        df_matrix = pd.DataFrame(m_data["matrix"], columns=m_data["buckets"], index=m_data["buckets"])
-                        st.dataframe(df_matrix.style.format("{:.2f}"))
-                    else:
-                        st.write("No data available.")
+            display_metrics_container(metrics_data=metrics)
 
     with tab_tokens:
         st.subheader("LLM Token Usage")
