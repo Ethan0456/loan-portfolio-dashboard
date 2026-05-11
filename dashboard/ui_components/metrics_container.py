@@ -13,6 +13,7 @@ if str(root_dir) not in sys.path:
 
 from tools.metric_engine import (
     get_transition_snapshot_options,
+    metric_3_collections_ts,
     metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
     metric_9_cohort_repayment,
@@ -162,6 +163,39 @@ def display_metric_3(data: dict) -> None:
         chart,
         use_container_width=True,
     )
+
+
+def display_metric_3_interactive(
+    db_path: Path | None,
+    fallback_monthly: dict,
+    fallback_quarterly: dict,
+) -> None:
+    fallback_data = {
+        "m3_monthly": fallback_monthly,
+        "m3_quarterly": fallback_quarterly,
+    }
+
+    if not db_path or not db_path.exists():
+        display_metric_3(fallback_data)
+        return
+
+    con = None
+    try:
+        db_path_str = str(db_path)
+        db_mtime = db_path.stat().st_mtime
+        con = duckdb.connect(db_path_str, read_only=True)
+        available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "loans_clean" not in available_tables or "schedule_clean" not in available_tables:
+            display_metric_3(fallback_data)
+            return
+
+        live_data = _compute_metric_3_cached(db_path_str, db_mtime)
+        display_metric_3(live_data)
+    except Exception:
+        display_metric_3(fallback_data)
+    finally:
+        if con is not None:
+            con.close()
 
 
 def display_metric_4(data: dict) -> None:
@@ -455,6 +489,21 @@ def _compute_metric_9_cached(
     con = duckdb.connect(db_path_str, read_only=True)
     try:
         return dict(metric_9_cohort_repayment(con, has_schedule=True))
+    finally:
+        con.close()
+
+
+@st.cache_data(show_spinner=False)
+def _compute_metric_3_cached(
+    db_path_str: str,
+    db_mtime: float,
+) -> dict:
+    con = duckdb.connect(db_path_str, read_only=True)
+    try:
+        return {
+            "m3_monthly": dict(metric_3_collections_ts(con, granularity="monthly")),
+            "m3_quarterly": dict(metric_3_collections_ts(con, granularity="quarterly")),
+        }
     finally:
         con.close()
 
@@ -835,7 +884,11 @@ def display_metrics_container(
     # --- M3: Overall Collections Efficienty - Time Series ---
     st.markdown("---")
     st.markdown("## Overall Collections Efficiency - Time Series")
-    display_metric_3({"m3_monthly": m3_monthly, "m3_quarterly": m3_quarterly})
+    display_metric_3_interactive(
+        session_path / "portfolio.duckdb" if session_path else None,
+        m3_monthly,
+        m3_quarterly,
+    )
 
     # --- M4: Collections Efficiency by DPD Bucket ---
     st.markdown("---")

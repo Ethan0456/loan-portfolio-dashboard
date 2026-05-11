@@ -295,16 +295,16 @@ def metric_3_collections_ts(
     # Check which tables are available
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     has_schedule = "schedule_clean" in tables
-    has_collections = "collections_clean" in tables
     schedule_columns = _table_columns(con, "schedule_clean") if has_schedule else set()
+    has_collections = "collections_clean" in tables
     collection_columns = _table_columns(con, "collections_clean") if has_collections else set()
 
     if granularity == "quarterly":
         period_expr = "DATE_TRUNC('quarter', due_date)::VARCHAR"
-        coll_period_expr = "DATE_TRUNC('quarter', actual_payment_date)::VARCHAR"
+        coll_period_expr = "DATE_TRUNC('quarter', CAST(actual_payment_date AS DATE))::VARCHAR"
     else:
         period_expr = "DATE_TRUNC('month', due_date)::VARCHAR"
-        coll_period_expr = "DATE_TRUNC('month', actual_payment_date)::VARCHAR"
+        coll_period_expr = "DATE_TRUNC('month', CAST(actual_payment_date AS DATE))::VARCHAR"
 
     # EMI due by period
     emi_df = pd.DataFrame(columns=["period", "emi_due_cr"])
@@ -327,7 +327,24 @@ def metric_3_collections_ts(
 
     # Amount collected by period
     coll_df = pd.DataFrame(columns=["period", "amount_collected_cr"])
-    if has_collections and {"actual_payment_date", "amount_collected", "loan_id"}.issubset(collection_columns):
+    collection_source_table = None
+    collection_source_columns: set[str] = set()
+    if {"actual_payment_date", "loan_id"}.issubset(schedule_columns):
+        collection_source_table = "schedule_clean"
+        collection_source_columns = schedule_columns
+    elif has_collections and {"actual_payment_date", "loan_id"}.issubset(collection_columns):
+        collection_source_table = "collections_clean"
+        collection_source_columns = collection_columns
+
+    if collection_source_table:
+        if {"principal_collected", "interest_collected"}.issubset(collection_source_columns):
+            collected_expr = "COALESCE(c.principal_collected, 0) + COALESCE(c.interest_collected, 0)"
+        elif "amount_collected" in collection_source_columns:
+            collected_expr = "COALESCE(c.amount_collected, 0)"
+        else:
+            collected_expr = None
+
+    if collection_source_table and collected_expr:
         sql_coll = f"""
             WITH loan_master AS (
                 SELECT loan_id, MAX(product_type) AS product_type, MAX(region) AS region, MAX(city) AS city, MAX(CAST(is_active_loan AS INT)) AS is_active
@@ -335,8 +352,8 @@ def metric_3_collections_ts(
                 GROUP BY loan_id
             )
             SELECT {coll_period_expr} AS period,
-                   SUM(c.amount_collected) / {_CR} AS amount_collected_cr
-            FROM collections_clean c
+                   SUM({collected_expr}) / {_CR} AS amount_collected_cr
+            FROM {collection_source_table} c
             JOIN loan_master l ON c.loan_id = l.loan_id
             WHERE l.is_active = 1 {loan_filt}
               AND c.actual_payment_date IS NOT NULL
