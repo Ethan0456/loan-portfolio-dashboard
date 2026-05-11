@@ -16,7 +16,7 @@ File naming convention (arbitrary, just for organisation):
 
 Each file schema:
     display_name: "Human-readable label shown in the UI"
-    provider: anthropic | openai       # required
+    provider: anthropic | openai | mock       # required
     model: <model-id>                  # required
     api_key: <literal or ${ENV_VAR}>   # required
     base_url: <url or null>            # optional
@@ -63,6 +63,7 @@ class LLMConfig:
     api_key: str             # resolved key (never empty if validation passes)
     model_info: ModelInfo | None
     base_url: str | None     # None = use provider default
+    mock_trace_path: str | None = None
     cost: CostConfig = field(default_factory=CostConfig)
 
     # Backwards-compat shims so orchestrator/client code keeps working
@@ -110,9 +111,9 @@ def _parse_preset(path: Path) -> LLMConfig:
     stem = path.stem
 
     provider = _resolve(raw.get("provider", "")).lower()
-    if provider not in ("anthropic", "openai"):
+    if provider not in ("anthropic", "openai", "mock"):
         raise ValueError(
-            f"{path.name}: 'provider' must be 'anthropic' or 'openai', got '{provider}'"
+            f"{path.name}: 'provider' must be 'anthropic', 'openai', or 'mock', got '{provider}'"
         )
 
     model = _resolve(raw.get("model", ""))
@@ -120,7 +121,7 @@ def _parse_preset(path: Path) -> LLMConfig:
         raise ValueError(f"{path.name}: 'model' is required")
 
     api_key = _resolve(raw.get("api_key", ""))
-    if not api_key:
+    if provider != "mock" and not api_key:
         raise ValueError(
             f"{path.name}: 'api_key' is empty. "
             f"Set a literal key or a ${{ENV_VAR}} that resolves to a non-empty value."
@@ -140,6 +141,8 @@ def _parse_preset(path: Path) -> LLMConfig:
     )
 
     model_info = raw.get("model_info")
+    mock_trace_path_raw = raw.get("mock_trace_path")
+    mock_trace_path = _resolve(mock_trace_path_raw) if mock_trace_path_raw else None
 
     return LLMConfig(
         file_name=stem,
@@ -148,6 +151,7 @@ def _parse_preset(path: Path) -> LLMConfig:
         model=model,
         api_key=api_key,
         base_url=base_url,
+        mock_trace_path=mock_trace_path,
         cost=cost,
         model_info=model_info,
     )

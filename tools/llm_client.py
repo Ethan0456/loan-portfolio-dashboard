@@ -75,10 +75,12 @@ def build_client(cfg: LLMConfig, agent: str = "unknown") -> "ChatCompletionClien
         base = _build_openai_client(cfg)
     elif cfg.provider == "anthropic":
         base = _build_anthropic_client(cfg)
+    elif cfg.provider == "mock":
+        base = _build_mock_client(cfg, agent)
     else:
         raise ValueError(
             f"Unsupported provider '{cfg.provider}'. "
-            "Must be 'openai' or 'anthropic'."
+            "Must be 'openai', 'anthropic', or 'mock'."
         )
 
     return _TrackedClient(base, cfg=cfg, agent=agent)
@@ -108,6 +110,22 @@ def _build_anthropic_client(cfg: LLMConfig) -> "ChatCompletionClient":
         kwargs["base_url"] = cfg.base_url
 
     return AnthropicChatCompletionClient(**kwargs)
+
+
+def _build_mock_client(cfg: LLMConfig, agent: str) -> "ChatCompletionClient":
+    from tools.mock_llm_client import MockReplayChatCompletionClient
+
+    if not cfg.mock_trace_path:
+        raise ValueError(
+            f"Mock config '{cfg.file_name}' requires 'mock_trace_path'."
+        )
+
+    return MockReplayChatCompletionClient(
+        model=cfg.model,
+        agent=agent,
+        trace_path=cfg.mock_trace_path,
+        model_info=cfg.model_info,
+    )
 
 
 # ---------------------------------------------------------------------------
