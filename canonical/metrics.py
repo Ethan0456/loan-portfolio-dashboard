@@ -40,8 +40,10 @@ class CollectionsTimeSeries(TypedDict):
 
 
 class CollectionsByDPDBucket(TypedDict):
-    selected_month: str
+    selected_month: Optional[str]
     buckets: list[str]
+    emi_due_cr: list[float]
+    amount_collected_cr: list[float]
     efficiency_rate_pct: list[float]
 
 

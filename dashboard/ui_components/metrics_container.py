@@ -3,6 +3,20 @@ import streamlit as st
 import altair as alt
 
 
+DPD_BUCKET_COLORS = {
+    "Current (0 DPD)": "#2E8B57",
+    "DPD 1-30": "#FFC107",
+    "DPD 31-60": "#FB8C00",
+    "DPD 61-90": "#F4511E",
+    "DPD 90+": "#D32F2F",
+}
+
+
+def _format_month_label(month_str: str) -> str:
+    parsed = pd.to_datetime(f"{month_str}-01", errors="coerce")
+    return parsed.strftime("%b-%Y") if pd.notna(parsed) else month_str
+
+
 def display_metric_3(data: dict) -> None:
     view = st.radio(
         "Select View",
@@ -134,6 +148,109 @@ def display_metric_3(data: dict) -> None:
     )
 
 
+def display_metric_4(data: dict) -> None:
+    available_months = data.get("available_months", [])
+    series = data.get("series", {})
+
+    if not available_months or not series:
+        st.info("Metric 4 is unavailable for this dataset because a prior month-end DPD snapshot is required.")
+        return
+
+    default_month = data.get("default_month")
+    default_index = (
+        available_months.index(default_month)
+        if default_month in available_months
+        else len(available_months) - 1
+    )
+
+    selected_month = st.selectbox(
+        "Reporting Month",
+        options=available_months,
+        index=default_index,
+        format_func=_format_month_label,
+        key="metric_4_month_selector",
+    )
+
+    dataset = series[selected_month]
+    df = pd.DataFrame(
+        {
+            "DPD Bucket": dataset["buckets"],
+            "Efficiency Rate (%)": dataset["efficiency_rate_pct"],
+            "EMI Due (INR Cr)": dataset.get("emi_due_cr", [0.0] * len(dataset["buckets"])),
+            "Amount Collected (INR Cr)": dataset.get("amount_collected_cr", [0.0] * len(dataset["buckets"])),
+        }
+    )
+    df["label"] = df["Efficiency Rate (%)"].map(lambda value: f"{value:.1f}%")
+
+    x_max = max(120.0, float(df["Efficiency Rate (%)"].max() or 0.0) * 1.15)
+
+    bars = (
+        alt.Chart(df)
+        .mark_bar(size=28)
+        .encode(
+            y=alt.Y(
+                "DPD Bucket:N",
+                sort=dataset["buckets"],
+                title="DPD Bucket",
+            ),
+            x=alt.X(
+                "Efficiency Rate (%):Q",
+                title="Collections Efficiency Rate (%)",
+                scale=alt.Scale(domain=[0, x_max]),
+            ),
+            color=alt.Color(
+                "DPD Bucket:N",
+                scale=alt.Scale(
+                    domain=list(DPD_BUCKET_COLORS.keys()),
+                    range=list(DPD_BUCKET_COLORS.values()),
+                ),
+                legend=None,
+            ),
+            tooltip=[
+                "DPD Bucket",
+                alt.Tooltip("Efficiency Rate (%):Q", format=".1f"),
+                alt.Tooltip("EMI Due (INR Cr):Q", format=".2f"),
+                alt.Tooltip("Amount Collected (INR Cr):Q", format=".2f"),
+            ],
+        )
+    )
+
+    labels = (
+        alt.Chart(df)
+        .mark_text(
+            align="left",
+            baseline="middle",
+            dx=6,
+            color="#1F2937",
+            fontSize=11,
+            fontWeight="bold",
+        )
+        .encode(
+            y=alt.Y("DPD Bucket:N", sort=dataset["buckets"]),
+            x=alt.X("Efficiency Rate (%):Q"),
+            text="label:N",
+        )
+    )
+
+    reference_line = alt.Chart(pd.DataFrame({"threshold": [100]})).mark_rule(
+        color="#6B7280",
+        strokeDash=[6, 4],
+        strokeWidth=2,
+    ).encode(x="threshold:Q")
+
+    chart = (
+        alt.layer(bars, reference_line, labels)
+        .properties(height=320)
+        .configure_axis(grid=True)
+    )
+
+    st.caption(
+        f"Reporting month: {_format_month_label(selected_month)}. "
+        "DPD bucket is assigned using the prior month-end snapshot, per the spec."
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
 def display_metrics_container(
     metrics_data: dict
 ):
@@ -141,6 +258,7 @@ def display_metrics_container(
     m2 = metrics_data.get("m2", {})
     m3_monthly = metrics_data.get("m3_monthly", {})
     m3_quarterly = metrics_data.get("m3_quarterly", {})
+    m4 = metrics_data.get("m4", {})
     m4_latest = metrics_data.get("m4_latest", {})
     m5 = metrics_data.get("m5", {})
     m6 = metrics_data.get("m6", {})
@@ -207,10 +325,20 @@ def display_metrics_container(
     # --- M4: Collections Efficiency by DPD Bucket ---
     st.markdown("---")
     st.markdown("## Collections Efficiency by DPD Bucket")
-    #     m4 = metrics.get("m4_latest", {})
-    #     if m4 and "buckets" in m4 and "efficiency_rate_pct" in m4:
-    #         df_m4 = pd.DataFrame({"DPD Bucket": m4["buckets"], "Efficiency %": m4["efficiency_rate_pct"]})
-    #         st.bar_chart(data=df_m4, x="DPD Bucket", y="Efficiency %")
+    if m4:
+        display_metric_4(m4)
+    elif m4_latest and "buckets" in m4_latest:
+        display_metric_4(
+            {
+                "available_months": [m4_latest.get("selected_month")],
+                "default_month": m4_latest.get("selected_month"),
+                "series": {
+                    m4_latest.get("selected_month"): m4_latest,
+                },
+            }
+        )
+    else:
+        st.info("No data available.")
             
     # with col_d:
     #     st.subheader("M9: Repayment Cohorts (Target Curve)")

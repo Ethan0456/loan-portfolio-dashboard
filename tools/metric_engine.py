@@ -263,8 +263,31 @@ def metric_4_collections_by_dpd(
         return CollectionsByDPDBucket(
             selected_month=selected_month,
             buckets=DPD_BUCKET_ORDER,
+            emi_due_cr=[0.0] * 5,
+            amount_collected_cr=[0.0] * 5,
             efficiency_rate_pct=[0.0] * 5,
         )
+
+    collection_columns = {
+        row[0]
+        for row in con.execute("DESCRIBE collections_clean").fetchall()
+    }
+    has_principal_collected = "principal_collected" in collection_columns
+    has_interest_collected = "interest_collected" in collection_columns
+    if has_principal_collected or has_interest_collected:
+        principal_expr = (
+            "COALESCE(c.principal_collected, 0)"
+            if has_principal_collected
+            else "0"
+        )
+        interest_expr = (
+            "COALESCE(c.interest_collected, 0)"
+            if has_interest_collected
+            else "0"
+        )
+        collected_sum_expr = f"{principal_expr} + {interest_expr}"
+    else:
+        collected_sum_expr = "COALESCE(c.amount_collected, 0)"
 
     sql = f"""
         WITH starting_bucket AS (
@@ -279,7 +302,9 @@ def metric_4_collections_by_dpd(
             GROUP BY s.loan_id
         ),
         coll AS (
-            SELECT c.loan_id, SUM(c.amount_collected) AS collected
+            SELECT
+                c.loan_id,
+                SUM({collected_sum_expr}) AS collected
             FROM collections_clean c
             WHERE DATE_TRUNC('month', c.actual_payment_date) = DATE_TRUNC('month', '{selected_month}-01'::DATE)
             GROUP BY c.loan_id
@@ -296,16 +321,85 @@ def metric_4_collections_by_dpd(
         GROUP BY sb.start_bucket
     """
     df = con.execute(sql).df()
+    emi_map = {}
+    collected_map = {}
     bucket_map = {}
     for _, row in df.iterrows():
-        eff = (row["total_collected"] / row["total_emi"] * 100) if row["total_emi"] > 0 else 0.0
+        total_emi = float(row["total_emi"] or 0.0)
+        total_collected = float(row["total_collected"] or 0.0)
+        eff = (total_collected / total_emi * 100) if total_emi > 0 else 0.0
+        emi_map[row["start_bucket"]] = round(total_emi / _CR, 2)
+        collected_map[row["start_bucket"]] = round(total_collected / _CR, 2)
         bucket_map[row["start_bucket"]] = round(eff, 1)
 
     return CollectionsByDPDBucket(
         selected_month=selected_month,
         buckets=DPD_BUCKET_ORDER,
+        emi_due_cr=[emi_map.get(b, 0.0) for b in DPD_BUCKET_ORDER],
+        amount_collected_cr=[collected_map.get(b, 0.0) for b in DPD_BUCKET_ORDER],
         efficiency_rate_pct=[bucket_map.get(b, 0.0) for b in DPD_BUCKET_ORDER],
     )
+
+
+def metric_4_collections_by_dpd_all_months(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> dict:
+    tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+    if "schedule_clean" not in tables or "collections_clean" not in tables:
+        return {
+            "available_months": [],
+            "default_month": None,
+            "series": {},
+        }
+
+    months_sql = """
+        WITH valid_schedule_months AS (
+            SELECT
+                DATE_TRUNC('month', due_date)::DATE AS month_start,
+                SUM(COALESCE(emi_due, 0)) AS total_emi_due
+            FROM schedule_clean
+            WHERE due_date IS NOT NULL
+            GROUP BY 1
+        )
+        SELECT STRFTIME(month_start, '%Y-%m') AS selected_month
+        FROM valid_schedule_months
+        WHERE total_emi_due > 0
+          AND EXISTS (
+            SELECT 1
+            FROM loans_clean l
+            WHERE l.snapshot_date::DATE < valid_schedule_months.month_start
+        )
+        ORDER BY 1
+    """
+    candidate_months = [
+        row[0]
+        for row in con.execute(months_sql).fetchall()
+        if row[0]
+    ]
+    series = {}
+    available_months = []
+    for month in candidate_months:
+        metric = dict(
+            metric_4_collections_by_dpd(
+                con,
+                selected_month=month,
+                product_type=product_type,
+                region=region,
+                city=city,
+            )
+        )
+        if sum(metric.get("emi_due_cr", [])) > 0:
+            available_months.append(month)
+            series[month] = metric
+
+    return {
+        "available_months": available_months,
+        "default_month": available_months[-1] if available_months else None,
+        "series": series,
+    }
 
 
 # ---------------------------------------------------------------------------

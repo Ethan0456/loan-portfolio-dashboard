@@ -24,7 +24,7 @@ from tools.metric_engine import (
     metric_1_portfolio_summary,
     metric_2_pos_by_dpd,
     metric_3_collections_ts,
-    metric_4_collections_by_dpd,
+    metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
     metric_9_cohort_repayment,
 )
@@ -101,10 +101,25 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
         m3_monthly = metric_3_collections_ts(con, granularity="monthly", **filter_kwargs)
         m3_quarterly = metric_3_collections_ts(con, granularity="quarterly", **filter_kwargs)
         
-        # M4 requires the selected_month. We use the latest snapshot from M1.
         latest = m1["snapshot_date"]
-        m4_latest = metric_4_collections_by_dpd(
-            con, selected_month=latest[:7] if latest else "", **filter_kwargs
+        m4 = metric_4_collections_by_dpd_all_months(con, **filter_kwargs)
+        default_m4_month = m4.get("default_month")
+        m4_latest = (
+            m4["series"][default_m4_month]
+            if default_m4_month and default_m4_month in m4["series"]
+            else {
+                "selected_month": None,
+                "buckets": [
+                    "Current (0 DPD)",
+                    "DPD 1-30",
+                    "DPD 31-60",
+                    "DPD 61-90",
+                    "DPD 90+",
+                ],
+                "emi_due_cr": [0.0] * 5,
+                "amount_collected_cr": [0.0] * 5,
+                "efficiency_rate_pct": [0.0] * 5,
+            }
         )
 
         # Transition matrices — latest month-end, monthly window
@@ -121,6 +136,7 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             "m2": dict(m2),
             "m3_monthly": dict(m3_monthly),
             "m3_quarterly": dict(m3_quarterly),
+            "m4": m4,
             "m4_latest": dict(m4_latest),
             "m5": dict(m5),
             "m6": dict(m6),
