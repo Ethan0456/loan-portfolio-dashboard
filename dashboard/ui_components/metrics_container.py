@@ -1,6 +1,19 @@
 import pandas as pd
 import streamlit as st
 import altair as alt
+from pathlib import Path
+import duckdb
+import sys
+
+# Add root dir to sys path so local modules like tools and dashboard can be imported
+root_dir = Path(__file__).parent.parent.absolute()
+if str(root_dir) not in sys.path:
+    sys.path.insert(0, str(root_dir))
+
+from tools.metric_engine import (
+    get_transition_snapshot_options,
+    metric_5_to_8_transition,
+)
 
 
 DPD_BUCKET_COLORS = {
@@ -251,8 +264,224 @@ def display_metric_4(data: dict) -> None:
     st.altair_chart(chart, use_container_width=True)
 
 
+def _format_snapshot_label(label: str | None) -> str:
+    if not label or label == "N/A":
+        return "N/A"
+    parsed = pd.to_datetime(label, errors="coerce")
+    if pd.notna(parsed):
+        return parsed.strftime("%b-%Y")
+    return str(label)
+
+
+def _matrix_cell_style(
+    value: float,
+    row_idx: int,
+    col_idx: int,
+    max_value: float,
+) -> str:
+    if max_value <= 0:
+        intensity = 0
+    else:
+        intensity = min(abs(value) / max_value, 1.0)
+
+    if row_idx == col_idx:
+        base = 235 - int(35 * intensity)
+        return (
+            f"background-color: rgb({base}, {base}, {base}); "
+            "color: #111827; font-weight: 600;"
+        )
+
+    shade = 245 - int(120 * intensity)
+    if col_idx < row_idx:
+        return (
+            f"background-color: rgb({shade}, 239, 239); "
+            "color: #7F1D1D;"
+        )
+
+    return (
+        f"background-color: rgb(236, {shade}, 236); "
+        "color: #166534;"
+    )
+
+
+def display_metric_5(data: dict) -> None:
+    if not data or "matrix" not in data or "buckets" not in data:
+        st.info("No data available.")
+        return
+
+    buckets = data["buckets"]
+    matrix_df = pd.DataFrame(
+        data["matrix"],
+        index=buckets,
+        columns=buckets,
+    )
+    matrix_df["Row Total"] = data.get("row_totals", matrix_df.sum(axis=1).round(2).tolist())
+    totals_row = data.get("col_totals", matrix_df[buckets].sum(axis=0).round(2).tolist()) + [
+        round(sum(data.get("row_totals", matrix_df[buckets].sum(axis=1).tolist())), 2)
+    ]
+    display_df = pd.concat(
+        [
+            matrix_df,
+            pd.DataFrame([totals_row], index=["Column Total"], columns=matrix_df.columns),
+        ]
+    )
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.markdown("**Time Window Type**")
+        st.caption(data.get("window_type", "monthly").replace("_", " ").title())
+    with col2:
+        st.markdown("**Start Period**")
+        st.caption(_format_snapshot_label(data.get("start_label")))
+    with col3:
+        st.markdown("**End Period**")
+        st.caption(_format_snapshot_label(data.get("end_label")))
+
+    if data.get("window_type") == "n_month_avg":
+        st.caption(
+            f"Averaging window: {data.get('averaging_window_months', 1)} months"
+        )
+
+    max_core_value = float(matrix_df[buckets].to_numpy().max()) if not matrix_df.empty else 0.0
+
+    def _style_transition_matrix(df: pd.DataFrame) -> pd.DataFrame:
+        styled = pd.DataFrame("", index=df.index, columns=df.columns)
+        for row_pos, row_name in enumerate(df.index):
+            for col_pos, col_name in enumerate(df.columns):
+                if row_name == "Column Total" or col_name == "Row Total":
+                    styled.loc[row_name, col_name] = (
+                        "background-color: #E5E7EB; color: #111827; font-weight: 700;"
+                    )
+                elif col_name == "Column Total":
+                    styled.loc[row_name, col_name] = (
+                        "background-color: #E5E7EB; color: #111827; font-weight: 700;"
+                    )
+                else:
+                    styled.loc[row_name, col_name] = _matrix_cell_style(
+                        float(df.loc[row_name, col_name]),
+                        row_pos,
+                        col_pos,
+                        max_core_value,
+                    )
+        return styled
+
+    styled_df = (
+        display_df.style
+        .format("{:.2f}")
+        .apply(_style_transition_matrix, axis=None)
+    )
+
+    st.caption(
+        "Rows show starting DPD bucket, columns show ending DPD bucket. "
+        "Values are Principal Outstanding in INR Crore."
+    )
+    st.dataframe(styled_df, use_container_width=True)
+
+
+def _quarter_label(snapshot_label: str) -> str:
+    parsed = pd.to_datetime(snapshot_label, errors="coerce")
+    if pd.isna(parsed):
+        return snapshot_label
+    quarter = ((parsed.month - 1) // 3) + 1
+    return f"Q{quarter}-{parsed.year}"
+
+
+def display_metric_5_interactive(
+    db_path: Path | None,
+    fallback_data: dict,
+) -> None:
+    if not db_path or not db_path.exists():
+        display_metric_5(fallback_data)
+        return
+
+    con = None
+    try:
+        con = duckdb.connect(str(db_path), read_only=True)
+        snapshot_options = get_transition_snapshot_options(con)
+
+        monthly_options = snapshot_options.get("monthly", [])
+        quarterly_options = snapshot_options.get("quarterly", [])
+        avg_options = monthly_options
+
+        if not monthly_options:
+            display_metric_5(fallback_data)
+            return
+
+        window_type_label = st.radio(
+            "Time Window Type",
+            ["Monthly", "Quarterly", "N-Month Average"],
+            horizontal=True,
+            key="m5_window_type",
+        )
+
+        col_period, col_avg = st.columns([2, 1])
+
+        with col_period:
+            if window_type_label == "Quarterly":
+                if not quarterly_options:
+                    st.info("Quarterly view is unavailable because there are not enough quarter-end snapshots.")
+                    display_metric_5(fallback_data)
+                    return
+                selected_end = st.selectbox(
+                    "Period Selector",
+                    options=quarterly_options,
+                    format_func=_quarter_label,
+                    key="m5_quarter_selector",
+                )
+                window_type = "quarterly"
+                averaging_window_months = 1
+            elif window_type_label == "N-Month Average":
+                selected_end = st.selectbox(
+                    "Period Selector",
+                    options=avg_options,
+                    format_func=_format_snapshot_label,
+                    index=len(avg_options) - 1,
+                    key="m5_avg_period_selector",
+                )
+                window_type = "n_month_avg"
+            else:
+                selected_end = st.selectbox(
+                    "Period Selector",
+                    options=monthly_options,
+                    format_func=_format_snapshot_label,
+                    index=len(monthly_options) - 1,
+                    key="m5_month_selector",
+                )
+                window_type = "monthly"
+                averaging_window_months = 1
+
+        with col_avg:
+            if window_type_label == "N-Month Average":
+                max_window = min(12, len(avg_options))
+                default_window = 3 if max_window >= 3 else max_window
+                averaging_window_months = st.selectbox(
+                    "Averaging Window",
+                    options=[n for n in (3, 6, 12) if n <= max_window] or list(range(1, max_window + 1)),
+                    index=0,
+                    key="m5_avg_window_selector",
+                )
+            else:
+                st.markdown("**Averaging Window**")
+                st.caption("Not applicable")
+
+        m5_live, _, _, _ = metric_5_to_8_transition(
+            con,
+            window_type=window_type,
+            selected_end=selected_end,
+            averaging_window_months=averaging_window_months,
+        )
+        display_metric_5(dict(m5_live))
+    except Exception as exc:
+        st.warning(f"Could not render interactive Metric 5 controls: {exc}")
+        display_metric_5(fallback_data)
+    finally:
+        if con is not None:
+            con.close()
+
+
 def display_metrics_container(
-    metrics_data: dict
+    metrics_data: dict,
+    session_path: Path | None = None,
 ):
     m1 = metrics_data.get("m1", {})
     m2 = metrics_data.get("m2", {})
@@ -339,6 +568,14 @@ def display_metrics_container(
         )
     else:
         st.info("No data available.")
+
+    # --- M5: POS Transition Matrix (INR Amount) ---
+    st.markdown("---")
+    st.markdown("## POS Transition Matrix (INR Amount)")
+    display_metric_5_interactive(
+        session_path / "portfolio.duckdb" if session_path else None,
+        m5,
+    )
             
     # with col_d:
     #     st.subheader("M9: Repayment Cohorts (Target Curve)")

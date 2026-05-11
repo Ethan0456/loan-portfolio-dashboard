@@ -248,7 +248,10 @@ if not is_new and session_path.exists():
                         st.error(f"Could not generate summary: {e}")
                         
         with metrics_container:
-            display_metrics_container(metrics_data=metrics)
+            display_metrics_container(
+                metrics_data=metrics,
+                session_path=session_path,
+            )
 
     with tab_tokens:
         st.subheader("LLM Token Usage")

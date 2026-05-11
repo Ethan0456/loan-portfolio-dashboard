@@ -63,6 +63,19 @@ def _prior_snapshot(con: duckdb.DuckDBPyConnection, latest: str) -> str | None:
     return row[0] if row else None
 
 
+def _table_columns(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+) -> set[str]:
+    try:
+        return {
+            row[0]
+            for row in con.execute(f"DESCRIBE {table_name}").fetchall()
+        }
+    except Exception:
+        return set()
+
+
 # ---------------------------------------------------------------------------
 # Metric 1 — Portfolio Summary (5 KPIs + MoM deltas)
 # ---------------------------------------------------------------------------
@@ -175,6 +188,8 @@ def metric_3_collections_ts(
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     has_schedule = "schedule_clean" in tables
     has_collections = "collections_clean" in tables
+    schedule_columns = _table_columns(con, "schedule_clean") if has_schedule else set()
+    collection_columns = _table_columns(con, "collections_clean") if has_collections else set()
 
     if granularity == "quarterly":
         period_expr = "DATE_TRUNC('quarter', due_date)::VARCHAR"
@@ -185,7 +200,7 @@ def metric_3_collections_ts(
 
     # EMI due by period
     emi_df = pd.DataFrame(columns=["period", "emi_due_cr"])
-    if has_schedule:
+    if has_schedule and {"due_date", "emi_due", "loan_id"}.issubset(schedule_columns):
         sql_emi = f"""
             WITH loan_master AS (
                 SELECT loan_id, MAX(product_type) AS product_type, MAX(region) AS region, MAX(city) AS city, MAX(CAST(is_active_loan AS INT)) AS is_active
@@ -204,7 +219,7 @@ def metric_3_collections_ts(
 
     # Amount collected by period
     coll_df = pd.DataFrame(columns=["period", "amount_collected_cr"])
-    if has_collections:
+    if has_collections and {"actual_payment_date", "amount_collected", "loan_id"}.issubset(collection_columns):
         sql_coll = f"""
             WITH loan_master AS (
                 SELECT loan_id, MAX(product_type) AS product_type, MAX(region) AS region, MAX(city) AS city, MAX(CAST(is_active_loan AS INT)) AS is_active
@@ -258,8 +273,16 @@ def metric_4_collections_by_dpd(
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     has_schedule = "schedule_clean" in tables
     has_collections = "collections_clean" in tables
+    schedule_columns = _table_columns(con, "schedule_clean") if has_schedule else set()
+    collection_columns = _table_columns(con, "collections_clean") if has_collections else set()
 
-    if not prior_snap or not has_schedule or not has_collections:
+    if (
+        not prior_snap
+        or not has_schedule
+        or not has_collections
+        or not {"loan_id", "due_date", "emi_due"}.issubset(schedule_columns)
+        or not {"loan_id", "actual_payment_date"}.issubset(collection_columns)
+    ):
         return CollectionsByDPDBucket(
             selected_month=selected_month,
             buckets=DPD_BUCKET_ORDER,
@@ -268,12 +291,9 @@ def metric_4_collections_by_dpd(
             efficiency_rate_pct=[0.0] * 5,
         )
 
-    collection_columns = {
-        row[0]
-        for row in con.execute("DESCRIBE collections_clean").fetchall()
-    }
     has_principal_collected = "principal_collected" in collection_columns
     has_interest_collected = "interest_collected" in collection_columns
+    has_amount_collected = "amount_collected" in collection_columns
     if has_principal_collected or has_interest_collected:
         principal_expr = (
             "COALESCE(c.principal_collected, 0)"
@@ -286,8 +306,16 @@ def metric_4_collections_by_dpd(
             else "0"
         )
         collected_sum_expr = f"{principal_expr} + {interest_expr}"
-    else:
+    elif has_amount_collected:
         collected_sum_expr = "COALESCE(c.amount_collected, 0)"
+    else:
+        return CollectionsByDPDBucket(
+            selected_month=selected_month,
+            buckets=DPD_BUCKET_ORDER,
+            emi_due_cr=[0.0] * 5,
+            amount_collected_cr=[0.0] * 5,
+            efficiency_rate_pct=[0.0] * 5,
+        )
 
     sql = f"""
         WITH starting_bucket AS (
@@ -349,6 +377,18 @@ def metric_4_collections_by_dpd_all_months(
 ) -> dict:
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     if "schedule_clean" not in tables or "collections_clean" not in tables:
+        return {
+            "available_months": [],
+            "default_month": None,
+            "series": {},
+        }
+
+    schedule_columns = _table_columns(con, "schedule_clean")
+    collection_columns = _table_columns(con, "collections_clean")
+    if (
+        not {"loan_id", "due_date", "emi_due"}.issubset(schedule_columns)
+        or not {"loan_id", "actual_payment_date"}.issubset(collection_columns)
+    ):
         return {
             "available_months": [],
             "default_month": None,
@@ -478,6 +518,29 @@ def _get_ordered_snapshots(con: duckdb.DuckDBPyConnection) -> list[str]:
     return [r[0] for r in rows]
 
 
+def get_transition_snapshot_options(
+    con: duckdb.DuckDBPyConnection,
+) -> dict[str, list[str]]:
+    """Return selectable end-snapshot options for monthly and quarterly views."""
+    snaps = _get_ordered_snapshots(con)
+    if len(snaps) < 2:
+        return {"monthly": [], "quarterly": []}
+
+    monthly = snaps[1:]
+    quarterly = []
+    for snap in snaps:
+        ts = pd.Timestamp(snap)
+        if ts.month in (3, 6, 9, 12):
+            prior_q_end = (ts.to_period("Q") - 1).end_time.normalize()
+            if any(pd.Timestamp(s).normalize() == prior_q_end for s in snaps):
+                quarterly.append(snap)
+
+    return {
+        "monthly": monthly,
+        "quarterly": quarterly,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Metric 5 — POS Transition Matrix (INR Crore)
 # Metric 6 — POS Transition Matrix (%)
@@ -539,10 +602,27 @@ def _compute_transition_matrices(
         )
 
     if window_type == "quarterly":
-        # Find prior quarter-end
         end_dt = pd.Timestamp(selected_end)
-        start_dt = end_dt - pd.DateOffset(months=3)
-        start_snap = min(snaps, key=lambda s: abs((pd.Timestamp(s) - start_dt).days))
+        prior_q_end = (end_dt.to_period("Q") - 1).end_time.normalize()
+        matching_prior = [
+            s for s in snaps
+            if pd.Timestamp(s).normalize() == prior_q_end
+        ]
+        if not matching_prior:
+            empty = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+            args = dict(
+                start_label="N/A",
+                end_label=selected_end,
+                window_type=window_type,
+                averaging_window_months=averaging_window_months,
+            )
+            return (
+                _matrix_to_result(empty, **args, matrix_type="pos_inr"),
+                _matrix_to_result(empty, **args, matrix_type="pos_pct"),
+                _matrix_to_result(empty, **args, matrix_type="count"),
+                _matrix_to_result(empty, **args, matrix_type="count_pct"),
+            )
+        start_snap = matching_prior[0]
         pairs = [(start_snap, selected_end)]
 
     elif window_type == "n_month_avg":
@@ -560,6 +640,21 @@ def _compute_transition_matrices(
         end_idx = snaps.index(selected_end) if selected_end in snaps else len(snaps) - 1
         s_idx = max(0, end_idx - 1)
         pairs = [(snaps[s_idx], selected_end)]
+
+    if not pairs:
+        empty = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+        args = dict(
+            start_label="N/A",
+            end_label=selected_end,
+            window_type=window_type,
+            averaging_window_months=averaging_window_months,
+        )
+        return (
+            _matrix_to_result(empty, **args, matrix_type="pos_inr"),
+            _matrix_to_result(empty, **args, matrix_type="pos_pct"),
+            _matrix_to_result(empty, **args, matrix_type="count"),
+            _matrix_to_result(empty, **args, matrix_type="count_pct"),
+        )
 
     # Accumulate matrices over pairs
     n = len(pairs)
@@ -625,6 +720,7 @@ def metric_9_cohort_repayment(
     filt = _filter_clause(product_type, region, city)
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     has_coll = "collections_clean" in tables
+    collection_columns = _table_columns(con, "collections_clean") if has_coll else set()
 
     # 9.1 — Total disbursed by cohort
     sql_disb = f"""
@@ -640,7 +736,11 @@ def metric_9_cohort_repayment(
     """
     disb_df = con.execute(sql_disb).df()
 
-    if disb_df.empty or not has_coll:
+    if (
+        disb_df.empty
+        or not has_coll
+        or not {"loan_id", "actual_payment_date", "principal_collected"}.issubset(collection_columns)
+    ):
         return CohortRepaymentRate(
             cohorts=[], mob_axis=[], repayment_rates={},
             target_curve=None, has_target_curve=False,

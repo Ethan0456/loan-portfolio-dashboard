@@ -85,11 +85,47 @@ def run_validation(
     report = ValidationReport()
 
     # --- Identify which tables hold which data domains ---
-    loan_table = _find_table(table_registry, ["loan", "facilit", "loan_facilit"])
-    borrower_table = _find_table(table_registry, ["borrower", "client", "customer"])
-    schedule_table = _find_table(table_registry, ["schedule", "payment_schedule"])
-    collections_table = _find_table(table_registry, ["collection", "transaction"])
-    collateral_table = _find_table(table_registry, ["collateral", "security"])
+    used_tables: set[str] = set()
+
+    loan_table = _find_table(
+        table_registry,
+        primary_keywords=["loan_facilit", "facilit", "loan"],
+        exclude=used_tables,
+    )
+    if loan_table:
+        used_tables.add(loan_table)
+
+    borrower_table = _find_table(
+        table_registry,
+        primary_keywords=["borrower", "client", "customer"],
+        exclude=used_tables,
+    )
+    if borrower_table:
+        used_tables.add(borrower_table)
+
+    schedule_table = _find_table(
+        table_registry,
+        primary_keywords=["payment_schedule", "schedule"],
+        secondary_keywords=["transaction"],
+        exclude=used_tables,
+    )
+    if schedule_table:
+        used_tables.add(schedule_table)
+
+    collections_table = _find_table(
+        table_registry,
+        primary_keywords=["collection", "collections"],
+        secondary_keywords=["transaction", "payment"],
+        exclude=used_tables,
+    )
+    if collections_table:
+        used_tables.add(collections_table)
+
+    collateral_table = _find_table(
+        table_registry,
+        primary_keywords=["collateral", "security"],
+        exclude=used_tables,
+    )
 
     if not loan_table:
         report.errors.append("Could not identify a loan master table in uploaded files.")
@@ -198,11 +234,38 @@ def run_validation(
 # Table identification
 # ---------------------------------------------------------------------------
 
-def _find_table(registry: dict[str, str], keywords: list[str]) -> str | None:
+def _find_table(
+    registry: dict[str, str],
+    primary_keywords: list[str],
+    secondary_keywords: list[str] | None = None,
+    exclude: set[str] | None = None,
+) -> str | None:
+    exclude = exclude or set()
+    secondary_keywords = secondary_keywords or []
+
+    best_table: str | None = None
+    best_score = -1
+
     for stem, tname in registry.items():
-        if any(kw in stem.lower() for kw in keywords):
-            return tname
-    return None
+        if tname in exclude:
+            continue
+
+        stem_l = stem.lower()
+        score = 0
+
+        for kw in primary_keywords:
+            if kw in stem_l:
+                score += 10 if stem_l == kw else 5
+
+        for kw in secondary_keywords:
+            if kw in stem_l:
+                score += 1
+
+        if score > best_score:
+            best_score = score
+            best_table = tname
+
+    return best_table if best_score > 0 else None
 
 
 # Known aliases for snapshot_date across different loan tape formats
