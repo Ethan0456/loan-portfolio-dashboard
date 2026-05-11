@@ -18,6 +18,12 @@ from dashboard.ui_components.metrics_container import display_metrics_container
 
 logger = get_logger(name="StreamlitUI")
 
+
+def _move_log_if_exists(source: Path, destination: Path) -> None:
+    if source.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(destination))
+
 st.set_page_config(page_title="Parse.ai Loan Analytics", layout="wide")
 st.title("Parse.ai Loan Portfolio Analytics Dashboard")
 
@@ -141,8 +147,9 @@ if generate_btn and is_new:
     old_logs = root_dir / "logs"
     if old_results.exists():
         shutil.rmtree(old_results)
-    if (old_logs / "llm_usage.jsonl").exists():
-        (old_logs / "llm_usage.jsonl").unlink(missing_ok=True)
+    for log_name in ["llm_usage.jsonl", "system.jsonl"]:
+        if (old_logs / log_name).exists():
+            (old_logs / log_name).unlink(missing_ok=True)
     
     # Run pipeline
     import threading
@@ -211,8 +218,8 @@ if generate_btn and is_new:
             if (old_results / filename).exists():
                 shutil.copy(old_results / filename, new_session_path / filename)
                 
-    if (old_logs / "llm_usage.jsonl").exists():
-        shutil.copy(old_logs / "llm_usage.jsonl", new_session_path / "llm_usage.jsonl")
+    _move_log_if_exists(old_logs / "llm_usage.jsonl", new_session_path / "llm_usage.jsonl")
+    _move_log_if_exists(old_logs / "system.jsonl", new_session_path / "system.jsonl")
 
     if success:
         status_container.success("✅ Backend Pipeline Completed Successfully! Metrics saved to session.")
