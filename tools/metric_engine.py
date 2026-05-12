@@ -27,6 +27,22 @@ from canonical.metrics import (
 _CR = 1e7   # INR → Crore divisor
 
 
+def _json_safe(value):
+    """Recursively convert pandas/numpy scalars into plain Python JSON-safe values."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    if hasattr(value, "item") and callable(getattr(value, "item")):
+        try:
+            return value.item()
+        except Exception:
+            pass
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Filter helper
 # ---------------------------------------------------------------------------
@@ -1633,7 +1649,7 @@ def cohort_repayment_from_base(
                 rates.append(None)
         repayment_rates[cohort] = rates
 
-    has_target_curve = (
+    has_target_curve = bool(
         "target_repayment_rate_pct" in base_df.columns
         and base_df["target_repayment_rate_pct"].notna().any()
     )

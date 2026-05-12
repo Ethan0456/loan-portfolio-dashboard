@@ -22,6 +22,7 @@ from autogen_agentchat.agents import AssistantAgent
 from tools.config_loader import LLMConfig
 from tools.llm_client import build_client
 from tools.metric_engine import (
+    _json_safe,
     metric_1_portfolio_summary,
     metric_2_pos_by_dpd,
     metric_3_collections_ts,
@@ -147,7 +148,7 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
         transition_base_df.to_parquet(transition_base_path, index=False)
         transition_views = build_transition_display_views(transition_base_df)
         transition_views_path = artifacts_dir / "transition_views.json"
-        transition_views_path.write_text(json.dumps(transition_views, indent=2))
+        transition_views_path.write_text(json.dumps(_json_safe(transition_views), indent=2))
 
         collections_ts_base_df = build_collections_time_series_base(con, **filter_kwargs)
         collections_ts_base_path = artifacts_dir / "collections_time_series_base.parquet"
@@ -160,7 +161,7 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             collections_bucket_base_df,
         )
         collections_views_path = artifacts_dir / "collections_views.json"
-        collections_views_path.write_text(json.dumps(collections_views, indent=2))
+        collections_views_path.write_text(json.dumps(_json_safe(collections_views), indent=2))
 
         cohort_base_df = build_cohort_repayment_base(
             con,
@@ -171,7 +172,7 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
         cohort_base_df.to_parquet(cohort_base_path, index=False)
         cohort_view = build_cohort_display_view(cohort_base_df)
         cohort_view_path = artifacts_dir / "cohort_repayment_view.json"
-        cohort_view_path.write_text(json.dumps(cohort_view, indent=2))
+        cohort_view_path.write_text(json.dumps(_json_safe(cohort_view), indent=2))
 
         metrics_dict = {
             "m1": dict(m1),
@@ -199,7 +200,7 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             },
         }
         
-        out_json = json.dumps(metrics_dict, indent=2)
+        out_json = json.dumps(_json_safe(metrics_dict), indent=2)
         
         out_path = Path("results/portfolio_metrics.json")
         out_path.parent.mkdir(parents=True, exist_ok=True)

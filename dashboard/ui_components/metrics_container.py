@@ -284,7 +284,7 @@ def display_metric_4(data: dict) -> None:
         options=selectable_months,
         index=default_index,
         format_func=_format_month_label,
-        key="metric_4_month_selector",
+        key="metric_4_month_selector_1",
     )
 
     dataset = series[selected_month]
@@ -419,7 +419,7 @@ def display_metric_4_interactive(
                 options=available_months,
                 index=default_index,
                 format_func=_format_month_label,
-                key="metric_4_month_selector",
+                key="metric_4_month_selector_2",
             )
 
             if selected_month in recent_views:
