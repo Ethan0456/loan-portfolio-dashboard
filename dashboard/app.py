@@ -26,10 +26,8 @@ def _move_log_if_exists(source: Path, destination: Path) -> None:
 
 st.set_page_config(page_title="Parse.ai Loan Analytics", layout="wide")
 st.title("Parse.ai Loan Portfolio Analytics Dashboard")
-st.warning(""" NOTE: The LLM models used are free, so they have high response times.
-
-To start a new session, select a model and upload some data in the sidebar, and then press Generate Loan Portfolio
-""")
+st.warning("NOTE: The LLM models provided here are free, so they have high response times.")
+st.info("To start a new session, select a model configuration and upload some data in the sidebar, and then press Generate Loan Portfolio")
 
 from dashboard.visualization_agent import generate_executive_summary
 
@@ -65,7 +63,7 @@ st.sidebar.markdown("---")
 
 # 1. Inputs (New Session) or Cached Inputs (Past Session)
 files_to_process = []
-selected_config = "modal-glm-5.1-fp8"
+selected_config = "nvidia-gemma4-31b"
 
 if is_new:
     st.sidebar.subheader("New Analysis Setup")
