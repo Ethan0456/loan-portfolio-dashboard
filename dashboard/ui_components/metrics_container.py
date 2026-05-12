@@ -1,3 +1,4 @@
+import json
 import pandas as pd
 import streamlit as st
 import altair as alt
@@ -12,11 +13,11 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
 from tools.metric_engine import (
-    get_transition_snapshot_options,
     metric_3_collections_ts,
     metric_4_collections_by_dpd_all_months,
-    metric_5_to_8_transition,
     metric_9_cohort_repayment,
+    transition_snapshot_options_from_base,
+    transition_matrices_from_base,
 )
 
 
@@ -28,10 +29,32 @@ DPD_BUCKET_COLORS = {
     "DPD 90+": "#D32F2F",
 }
 
+TRANSITION_BUCKETS = [
+    "Current (0 DPD)",
+    "DPD 1-30",
+    "DPD 31-60",
+    "DPD 61-90",
+    "DPD 90+",
+]
+
 
 def _format_month_label(month_str: str) -> str:
     parsed = pd.to_datetime(f"{month_str}-01", errors="coerce")
     return parsed.strftime("%b-%Y") if pd.notna(parsed) else month_str
+
+
+def _previous_quarter_end_month(period_key: str) -> str | None:
+    normalized = str(period_key).strip()
+    if len(normalized) != 7:
+        normalized = _format_snapshot_label(normalized)
+    try:
+        month_period = pd.Period(normalized, freq="M")
+    except Exception:
+        return None
+    prev_quarter = month_period.asfreq("Q") - 1
+    return prev_quarter.asfreq("M", how="end").strftime("%Y-%m")
+
+
 
 
 def display_metric_3(data: dict) -> None:
@@ -449,36 +472,36 @@ def _quarter_label(snapshot_label: str) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def _get_transition_snapshot_options_cached(
-    db_path_str: str,
-    db_mtime: float,
-) -> dict[str, list[str]]:
-    con = duckdb.connect(db_path_str, read_only=True)
-    try:
-        return get_transition_snapshot_options(con)
-    finally:
-        con.close()
+def _load_transition_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> pd.DataFrame:
+    return pd.read_parquet(parquet_path_str)
+
+
+@st.cache_data(show_spinner=False)
+def _load_transition_views_cached(
+    json_path_str: str,
+    json_mtime: float,
+) -> dict:
+    return json.loads(Path(json_path_str).read_text())
 
 
 @st.cache_data(show_spinner=False)
 def _compute_transition_matrices_cached(
-    db_path_str: str,
-    db_mtime: float,
+    parquet_path_str: str,
+    parquet_mtime: float,
     window_type: str,
     selected_end: str,
     averaging_window_months: int,
 ) -> tuple[dict, dict, dict, dict]:
-    con = duckdb.connect(db_path_str, read_only=True)
-    try:
-        m5, m6, m7, m8 = metric_5_to_8_transition(
-            con,
-            window_type=window_type,
-            selected_end=selected_end,
-            averaging_window_months=averaging_window_months,
-        )
-        return dict(m5), dict(m6), dict(m7), dict(m8)
-    finally:
-        con.close()
+    base_df = _load_transition_base_cached(parquet_path_str, parquet_mtime)
+    return transition_matrices_from_base(
+        base_df,
+        window_type=window_type,
+        selected_end=selected_end,
+        averaging_window_months=averaging_window_months,
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -750,8 +773,124 @@ def _render_transition_controls(
     return (window_type, selected_end, averaging_window_months)
 
 
+def _resolve_session_artifact_path(
+    session_path: Path | None,
+    manifest_path: str | None,
+    default_filename: str,
+) -> Path | None:
+    if session_path:
+        session_candidate = session_path / "artifacts" / default_filename
+        if session_candidate.exists():
+            return session_candidate
+
+    if manifest_path:
+        candidate = Path(manifest_path)
+        if candidate.is_absolute() and candidate.exists():
+            return candidate
+        repo_root = Path(__file__).resolve().parents[2]
+        repo_candidate = repo_root / candidate
+        if repo_candidate.exists():
+            return repo_candidate
+
+    return None
+
+
+def _lookup_transition_view_from_cache(
+    transition_views: dict,
+    *,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int,
+) -> tuple[dict, dict, dict, dict] | None:
+    recent_views = transition_views.get("recent_views", {})
+    if window_type == "monthly":
+        payload = recent_views.get("monthly", {}).get(selected_end)
+    elif window_type == "quarterly":
+        payload = recent_views.get("quarterly", {}).get(selected_end)
+    else:
+        payload = recent_views.get("n_month_avg", {}).get(
+            f"{averaging_window_months}_{selected_end}"
+        )
+
+    if not payload:
+        return None
+
+    return (
+        payload.get("m5", {}),
+        payload.get("m6", {}),
+        payload.get("m7", {}),
+        payload.get("m8", {}),
+    )
+
+
+def _transition_view_cache_path(
+    session_path: Path | None,
+    *,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int,
+) -> Path | None:
+    if not session_path:
+        return None
+    safe_end = selected_end.replace("/", "-")
+    if window_type == "n_month_avg":
+        filename = f"{window_type}__{averaging_window_months}__{safe_end}.json"
+    else:
+        filename = f"{window_type}__{safe_end}.json"
+    return session_path / "artifacts" / "transition_views" / filename
+
+
+@st.cache_data(show_spinner=False)
+def _load_transition_view_file_cached(
+    json_path_str: str,
+    json_mtime: float,
+) -> tuple[dict, dict, dict, dict]:
+    payload = json.loads(Path(json_path_str).read_text())
+    return (
+        payload.get("m5", {}),
+        payload.get("m6", {}),
+        payload.get("m7", {}),
+        payload.get("m8", {}),
+    )
+
+
+def _persist_transition_view(
+    session_path: Path | None,
+    *,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int,
+    m5: dict,
+    m6: dict,
+    m7: dict,
+    m8: dict,
+) -> None:
+    cache_path = _transition_view_cache_path(
+        session_path,
+        window_type=window_type,
+        selected_end=selected_end,
+        averaging_window_months=averaging_window_months,
+    )
+    if not cache_path or cache_path.exists():
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "m5": m5,
+                "m6": m6,
+                "m7": m7,
+                "m8": m8,
+            },
+            indent=2,
+        )
+    )
+
+
 def display_metrics_5_and_6_interactive(
-    db_path: Path | None,
+    session_path: Path | None,
+    transition_artifact_path: str | None,
+    transition_views_path: str | None,
     fallback_m5: dict,
     fallback_m6: dict,
     fallback_m7: dict,
@@ -775,42 +914,94 @@ def display_metrics_5_and_6_interactive(
         with tabs[3]:
             display_metric_8(m8_data)
 
-    if not db_path or not db_path.exists():
+    base_artifact_path = _resolve_session_artifact_path(
+        session_path,
+        transition_artifact_path,
+        "transition_base.parquet",
+    )
+    views_artifact_path = _resolve_session_artifact_path(
+        session_path,
+        transition_views_path,
+        "transition_views.json",
+    )
+
+    transition_views = {}
+    snapshot_options = {"monthly": [], "quarterly": []}
+    if views_artifact_path and views_artifact_path.exists():
+        transition_views = _load_transition_views_cached(
+            str(views_artifact_path),
+            views_artifact_path.stat().st_mtime,
+        )
+        snapshot_options = {
+            "monthly": transition_views.get("available_monthly_periods", []),
+            "quarterly": transition_views.get("available_quarterly_periods", []),
+        }
+
+    if not snapshot_options["monthly"] and base_artifact_path and base_artifact_path.exists():
+        transition_base_df = _load_transition_base_cached(
+            str(base_artifact_path),
+            base_artifact_path.stat().st_mtime,
+        )
+        snapshot_options = transition_snapshot_options_from_base(transition_base_df)
+
+    if not snapshot_options["monthly"]:
         _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
         return
 
-    con = None
     try:
-        db_path_str = str(db_path)
-        db_mtime = db_path.stat().st_mtime
-        con = duckdb.connect(db_path_str, read_only=True)
-        available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
-        if "loans_clean" not in available_tables:
-            _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
-            return
-        snapshot_options = _get_transition_snapshot_options_cached(
-            db_path_str,
-            db_mtime,
-        )
-
         window_type, selected_end, averaging_window_months = _render_transition_controls(snapshot_options)
         if not selected_end:
             _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
             return
 
+        cached_view = _lookup_transition_view_from_cache(
+            transition_views,
+            window_type=window_type,
+            selected_end=selected_end,
+            averaging_window_months=averaging_window_months,
+        )
+        if cached_view:
+            _render_tabs(*cached_view)
+            return
+
+        cache_path = _transition_view_cache_path(
+            session_path,
+            window_type=window_type,
+            selected_end=selected_end,
+            averaging_window_months=averaging_window_months,
+        )
+        if cache_path and cache_path.exists():
+            materialized_view = _load_transition_view_file_cached(
+                str(cache_path),
+                cache_path.stat().st_mtime,
+            )
+            _render_tabs(*materialized_view)
+            return
+
+        if not base_artifact_path or not base_artifact_path.exists():
+            _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
+            return
+
         m5_live, m6_live, m7_live, m8_live = _compute_transition_matrices_cached(
-            db_path_str,
-            db_mtime,
+            str(base_artifact_path),
+            base_artifact_path.stat().st_mtime,
             window_type,
             selected_end,
             averaging_window_months,
         )
+        _persist_transition_view(
+            session_path,
+            window_type=window_type,
+            selected_end=selected_end,
+            averaging_window_months=averaging_window_months,
+            m5=m5_live,
+            m6=m6_live,
+            m7=m7_live,
+            m8=m8_live,
+        )
         _render_tabs(m5_live, m6_live, m7_live, m8_live)
     except Exception:
         _render_tabs(fallback_m5, fallback_m6, fallback_m7, fallback_m8)
-    finally:
-        if con is not None:
-            con.close()
 
 
 def display_metrics_container(
@@ -828,6 +1019,7 @@ def display_metrics_container(
     m7 = metrics_data.get("m7", {})
     m8 = metrics_data.get("m8", {})
     m9 = metrics_data.get("m9", {})
+    artifacts = metrics_data.get("artifacts", {})
 
     # --- M1: Portfolio Snapshot ---
     st.markdown("---")
@@ -916,7 +1108,9 @@ def display_metrics_container(
     st.markdown("---")
     st.markdown("## Transition Matrices")
     display_metrics_5_and_6_interactive(
-        session_path / "portfolio.duckdb" if session_path else None,
+        session_path,
+        artifacts.get("transition_base"),
+        artifacts.get("transition_views"),
         m5,
         m6,
         m7,

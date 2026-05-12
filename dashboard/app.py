@@ -12,6 +12,7 @@ import time
 import shutil
 from datetime import datetime
 import asyncio
+import matplotlib.cm as cm
 
 from tools.logger import get_logger
 from dashboard.ui_components.metrics_container import display_metrics_container
@@ -219,6 +220,9 @@ if generate_btn and is_new:
         for filename in ["portfolio_metrics.json", "portfolio.duckdb", "schema_mapping.json"]:
             if (old_results / filename).exists():
                 shutil.copy(old_results / filename, new_session_path / filename)
+        artifacts_dir = old_results / "artifacts"
+        if artifacts_dir.exists():
+            shutil.copytree(artifacts_dir, new_session_path / "artifacts", dirs_exist_ok=True)
                 
     _move_log_if_exists(old_logs / "llm_usage.jsonl", new_session_path / "llm_usage.jsonl")
     _move_log_if_exists(old_logs / "system.jsonl", new_session_path / "system.jsonl")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from pathlib import Path
 
 import duckdb
 from autogen_agentchat.agents import AssistantAgent
@@ -27,6 +28,8 @@ from tools.metric_engine import (
     metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
     metric_9_cohort_repayment,
+    build_transition_base,
+    build_transition_display_views,
 )
 
 
@@ -131,6 +134,16 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             con, has_schedule=has_schedule, **filter_kwargs
         )
 
+        artifacts_dir = Path("results/artifacts")
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        transition_base_df = build_transition_base(con, **filter_kwargs)
+        transition_base_path = artifacts_dir / "transition_base.parquet"
+        transition_base_df.to_parquet(transition_base_path, index=False)
+        transition_views = build_transition_display_views(transition_base_df)
+        transition_views_path = artifacts_dir / "transition_views.json"
+        transition_views_path.write_text(json.dumps(transition_views, indent=2))
+
         metrics_dict = {
             "m1": dict(m1),
             "m2": dict(m2),
@@ -143,6 +156,10 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             "m7": dict(m7),
             "m8": dict(m8),
             "m9": dict(m9),
+            "artifacts": {
+                "transition_base": str(transition_base_path),
+                "transition_views": str(transition_views_path),
+            },
             "meta": {
                 "filters": filter_kwargs,
             },
@@ -150,7 +167,6 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
         
         out_json = json.dumps(metrics_dict, indent=2)
         
-        from pathlib import Path
         out_path = Path("results/portfolio_metrics.json")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(out_json)

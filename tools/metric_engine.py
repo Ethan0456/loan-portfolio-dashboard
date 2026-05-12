@@ -589,6 +589,9 @@ def _build_transition_df(
             )
             SELECT
                 s.loan_id AS loan_id,
+                l.product_type,
+                l.region,
+                l.city,
                 {start_bucket_expr} AS start_bucket,
                 {end_bucket_expr} AS end_bucket,
                 s.principal_outstanding AS start_pos
@@ -607,6 +610,9 @@ def _build_transition_df(
     sql = f"""
         SELECT
             s.loan_id,
+            s.product_type,
+            s.region,
+            s.city,
             s.dpd_bucket      AS start_bucket,
             e.dpd_bucket      AS end_bucket,
             s.principal_outstanding AS start_pos
@@ -836,6 +842,300 @@ def _compute_transition_matrices(
         _matrix_to_result(cnt_sum,  **args, matrix_type="count"),
         _matrix_to_result(cpct_sum, **args, matrix_type="count_pct"),
     )
+
+
+def build_transition_base(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> pd.DataFrame:
+    """
+    Build a reusable transition artifact for Metrics 5-8.
+
+    One row per aggregated bucket-pair transition. Includes:
+      - all valid monthly consecutive transitions
+      - all valid quarterly transitions (previous quarter-end -> selected quarter-end)
+    """
+    filt = _filter_clause(product_type, region, city, table_alias="l")
+    snaps = _get_ordered_snapshots(con)
+    if len(snaps) < 2:
+        return pd.DataFrame(
+            columns=[
+                "window_type",
+                "start_period",
+                "end_period",
+                "product_type",
+                "region",
+                "city",
+                "start_bucket",
+                "end_bucket",
+                "start_pos_inr_sum",
+                "loan_count",
+            ]
+        )
+
+    monthly_pairs = [(snaps[i - 1], snaps[i]) for i in range(1, len(snaps))]
+    quarterly_pairs = []
+    for end_period in snaps:
+        if end_period == _quarter_end_period_key(end_period):
+            prior_q_end = _previous_quarter_end_period_key(end_period)
+            if prior_q_end and prior_q_end in snaps:
+                quarterly_pairs.append((prior_q_end, end_period))
+
+    frames: list[pd.DataFrame] = []
+    for window_type, pairs in [("monthly", monthly_pairs), ("quarterly", quarterly_pairs)]:
+        for start_period, end_period in pairs:
+            df = _build_transition_df(con, start_period, end_period, filt)
+            if df.empty:
+                continue
+            df = df.copy()
+            df["product_type"] = df["product_type"].fillna("__ALL__")
+            df["region"] = df["region"].fillna("__ALL__")
+            df["city"] = df["city"].fillna("__ALL__")
+            df["window_type"] = window_type
+            df["start_period"] = start_period
+            df["end_period"] = end_period
+            df["start_pos_inr"] = pd.to_numeric(df["start_pos"], errors="coerce").fillna(0.0)
+            df["loan_count"] = 1
+            aggregated = (
+                df[
+                    [
+                        "window_type",
+                        "start_period",
+                        "end_period",
+                        "product_type",
+                        "region",
+                        "city",
+                        "start_bucket",
+                        "end_bucket",
+                        "start_pos_inr",
+                        "loan_count",
+                    ]
+                ]
+                .groupby(
+                    [
+                        "window_type",
+                        "start_period",
+                        "end_period",
+                        "product_type",
+                        "region",
+                        "city",
+                        "start_bucket",
+                        "end_bucket",
+                    ],
+                    dropna=False,
+                    as_index=False,
+                )
+                .agg(
+                    start_pos_inr_sum=("start_pos_inr", "sum"),
+                    loan_count=("loan_count", "sum"),
+                )
+            )
+            frames.append(aggregated)
+
+    if not frames:
+        return pd.DataFrame(
+            columns=[
+                "window_type",
+                "start_period",
+                "end_period",
+                "product_type",
+                "region",
+                "city",
+                "start_bucket",
+                "end_bucket",
+                "start_pos_inr_sum",
+                "loan_count",
+            ]
+        )
+
+    return pd.concat(frames, ignore_index=True)
+
+
+def transition_snapshot_options_from_base(
+    transition_base_df: pd.DataFrame,
+) -> dict[str, list[str]]:
+    if transition_base_df.empty:
+        return {"monthly": [], "quarterly": []}
+
+    monthly = sorted(
+        transition_base_df.loc[
+            transition_base_df["window_type"] == "monthly", "end_period"
+        ].dropna().astype(str).unique().tolist()
+    )
+    quarterly = sorted(
+        transition_base_df.loc[
+            transition_base_df["window_type"] == "quarterly", "end_period"
+        ].dropna().astype(str).unique().tolist()
+    )
+    return {"monthly": monthly, "quarterly": quarterly}
+
+
+def _empty_transition_results_from_base(
+    window_type: str,
+    averaging_window_months: int,
+) -> tuple[dict, dict, dict, dict]:
+    empty = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+    args = dict(
+        start_label="N/A",
+        end_label="N/A",
+        window_type=window_type,
+        averaging_window_months=averaging_window_months,
+    )
+    return (
+        dict(_matrix_to_result(empty / _CR, **args, matrix_type="pos_inr")),
+        dict(_matrix_to_result(empty, **args, matrix_type="pos_pct")),
+        dict(_matrix_to_result(empty, **args, matrix_type="count")),
+        dict(_matrix_to_result(empty, **args, matrix_type="count_pct")),
+    )
+
+
+def transition_matrices_from_base(
+    transition_base_df: pd.DataFrame,
+    *,
+    window_type: str,
+    selected_end: str,
+    averaging_window_months: int,
+) -> tuple[dict, dict, dict, dict]:
+    if transition_base_df.empty:
+        return _empty_transition_results_from_base(window_type, averaging_window_months)
+
+    base_df = transition_base_df.copy()
+    base_df["start_period"] = base_df["start_period"].astype(str)
+    base_df["end_period"] = base_df["end_period"].astype(str)
+
+    if window_type == "quarterly":
+        pair_frames = [
+            base_df[
+                (base_df["window_type"] == "quarterly")
+                & (base_df["end_period"] == selected_end)
+            ].copy()
+        ]
+    elif window_type == "n_month_avg":
+        monthly_options = transition_snapshot_options_from_base(base_df)["monthly"]
+        if selected_end not in monthly_options:
+            return _empty_transition_results_from_base(window_type, averaging_window_months)
+        end_idx = monthly_options.index(selected_end)
+        periods = monthly_options[max(0, end_idx - averaging_window_months + 1): end_idx + 1]
+        pair_frames = [
+            base_df[
+                (base_df["window_type"] == "monthly")
+                & (base_df["end_period"] == period)
+            ].copy()
+            for period in periods
+        ]
+    else:
+        pair_frames = [
+            base_df[
+                (base_df["window_type"] == "monthly")
+                & (base_df["end_period"] == selected_end)
+            ].copy()
+        ]
+
+    pair_frames = [df for df in pair_frames if not df.empty]
+    if not pair_frames:
+        return _empty_transition_results_from_base(window_type, averaging_window_months)
+
+    pos_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+    cnt_sum = pd.DataFrame(0.0, index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER)
+
+    for pair_df in pair_frames:
+        pos_piv = pair_df.pivot_table(
+            index="start_bucket",
+            columns="end_bucket",
+            values="start_pos_inr_sum",
+            aggfunc="sum",
+            fill_value=0.0,
+        ).reindex(index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER, fill_value=0.0)
+        cnt_piv = pair_df.pivot_table(
+            index="start_bucket",
+            columns="end_bucket",
+            values="loan_count",
+            aggfunc="sum",
+            fill_value=0.0,
+        ).reindex(index=DPD_BUCKET_ORDER, columns=DPD_BUCKET_ORDER, fill_value=0.0)
+        pos_sum += pos_piv
+        cnt_sum += cnt_piv
+
+    if len(pair_frames) > 1:
+        pos_sum /= len(pair_frames)
+        cnt_sum /= len(pair_frames)
+
+    pos_pct = pos_sum.div(pos_sum.sum(axis=1).replace(0, float("nan")), axis=0).fillna(0.0) * 100
+    cnt_pct = cnt_sum.div(cnt_sum.sum(axis=1).replace(0, float("nan")), axis=0).fillna(0.0) * 100
+
+    start_label = pair_frames[-1]["start_period"].iloc[0]
+    end_label = pair_frames[0]["end_period"].iloc[0]
+    args = dict(
+        start_label=start_label,
+        end_label=end_label,
+        window_type=window_type,
+        averaging_window_months=averaging_window_months,
+    )
+    return (
+        dict(_matrix_to_result(pos_sum / _CR, **args, matrix_type="pos_inr")),
+        dict(_matrix_to_result(pos_pct, **args, matrix_type="pos_pct")),
+        dict(_matrix_to_result(cnt_sum, **args, matrix_type="count")),
+        dict(_matrix_to_result(cnt_pct, **args, matrix_type="count_pct")),
+    )
+
+
+def build_transition_display_views(
+    transition_base_df: pd.DataFrame,
+    recent_months: int = 3,
+    recent_quarters: int = 2,
+    averaging_windows: tuple[int, ...] = (3,),
+) -> dict:
+    options = transition_snapshot_options_from_base(transition_base_df)
+    monthly_options = options["monthly"]
+    quarterly_options = options["quarterly"]
+
+    views: dict[str, dict] = {
+        "monthly": {},
+        "quarterly": {},
+        "n_month_avg": {},
+    }
+
+    for period in monthly_options[-recent_months:]:
+        m5, m6, m7, m8 = transition_matrices_from_base(
+            transition_base_df,
+            window_type="monthly",
+            selected_end=period,
+            averaging_window_months=1,
+        )
+        views["monthly"][period] = {"m5": m5, "m6": m6, "m7": m7, "m8": m8}
+
+    for period in quarterly_options[-recent_quarters:]:
+        m5, m6, m7, m8 = transition_matrices_from_base(
+            transition_base_df,
+            window_type="quarterly",
+            selected_end=period,
+            averaging_window_months=1,
+        )
+        views["quarterly"][period] = {"m5": m5, "m6": m6, "m7": m7, "m8": m8}
+
+    for window in averaging_windows:
+        if len(monthly_options) >= window:
+            period = monthly_options[-1]
+            m5, m6, m7, m8 = transition_matrices_from_base(
+                transition_base_df,
+                window_type="n_month_avg",
+                selected_end=period,
+                averaging_window_months=window,
+            )
+            views["n_month_avg"][f"{window}_{period}"] = {
+                "m5": m5,
+                "m6": m6,
+                "m7": m7,
+                "m8": m8,
+            }
+
+    return {
+        "available_monthly_periods": monthly_options,
+        "available_quarterly_periods": quarterly_options,
+        "recent_views": views,
+    }
 
 
 def metric_5_to_8_transition(
