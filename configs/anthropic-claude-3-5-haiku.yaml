@@ -1,9 +1,0 @@
-display_name: "Anthropic — claude-3-5-haiku"
-provider: anthropic
-model: claude-3-5-haiku-20241022
-api_key: ${ANTHROPIC_API_KEY}
-base_url: null
-
-cost:
-  input_cost_per_mtok: 0.8
-  output_cost_per_mtok: 4.0

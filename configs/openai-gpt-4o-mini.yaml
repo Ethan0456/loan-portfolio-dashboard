@@ -1,9 +1,0 @@
-display_name: "OpenAI — gpt-4o-mini"
-provider: openai
-model: gpt-4o-mini
-api_key: ${OPENAI_API_KEY}
-base_url: null
-
-cost:
-  input_cost_per_mtok: 0.15
-  output_cost_per_mtok: 0.6

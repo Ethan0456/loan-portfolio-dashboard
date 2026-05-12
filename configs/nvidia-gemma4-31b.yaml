@@ -1,0 +1,15 @@
+display_name: "Nvidia — gemma4:e4b"
+provider: openai                 # OpenAI-compatible endpoint
+model: google/gemma-4-31b-it
+api_key: ${NVIDIA_API_KEY}
+base_url: https://integrate.api.nvidia.com/v1
+model_info:
+  json_output: True
+  function_calling: True
+  vision: True
+  family: gemma4
+  structured_output: True
+
+cost:
+  input_cost_per_mtok: 0.0      # update if Modal publishes pricing
+  output_cost_per_mtok: 0.0
