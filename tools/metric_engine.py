@@ -560,6 +560,222 @@ def metric_4_collections_by_dpd_all_months(
     }
 
 
+def build_collections_time_series_base(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> pd.DataFrame:
+    monthly = dict(
+        metric_3_collections_ts(
+            con,
+            granularity="monthly",
+            product_type=product_type,
+            region=region,
+            city=city,
+        )
+    )
+    periods = monthly.get("periods", [])
+    if not periods:
+        return pd.DataFrame(
+            columns=[
+                "period",
+                "emi_due_cr",
+                "amount_collected_cr",
+                "efficiency_rate_pct",
+            ]
+        )
+
+    return pd.DataFrame(
+        {
+            "period": periods,
+            "emi_due_cr": monthly.get("emi_due_cr", []),
+            "amount_collected_cr": monthly.get("amount_collected_cr", []),
+            "efficiency_rate_pct": monthly.get("efficiency_rate_pct", []),
+        }
+    )
+
+
+def collections_time_series_from_base(
+    collections_ts_base_df: pd.DataFrame,
+    *,
+    granularity: str,
+) -> dict:
+    if collections_ts_base_df.empty:
+        return dict(
+            CollectionsTimeSeries(
+                periods=[],
+                emi_due_cr=[],
+                amount_collected_cr=[],
+                efficiency_rate_pct=[],
+                granularity=granularity,
+            )
+        )
+
+    base_df = collections_ts_base_df.copy()
+    base_df["period"] = pd.to_datetime(base_df["period"], errors="coerce")
+    base_df = base_df.dropna(subset=["period"]).copy()
+    if base_df.empty:
+        return dict(
+            CollectionsTimeSeries(
+                periods=[],
+                emi_due_cr=[],
+                amount_collected_cr=[],
+                efficiency_rate_pct=[],
+                granularity=granularity,
+            )
+        )
+
+    if granularity == "quarterly":
+        base_df["group_period"] = base_df["period"].dt.to_period("Q").astype(str)
+    else:
+        base_df["group_period"] = base_df["period"].dt.strftime("%Y-%m")
+
+    grouped = (
+        base_df.groupby("group_period", as_index=False)[["emi_due_cr", "amount_collected_cr"]]
+        .sum()
+        .sort_values("group_period")
+    )
+    grouped["efficiency_rate_pct"] = (
+        grouped["amount_collected_cr"]
+        / grouped["emi_due_cr"].replace(0, float("nan"))
+        * 100
+    ).round(1).fillna(0.0)
+    grouped["emi_due_cr"] = grouped["emi_due_cr"].round(2)
+    grouped["amount_collected_cr"] = grouped["amount_collected_cr"].round(2)
+
+    return dict(
+        CollectionsTimeSeries(
+            periods=grouped["group_period"].tolist(),
+            emi_due_cr=grouped["emi_due_cr"].tolist(),
+            amount_collected_cr=grouped["amount_collected_cr"].tolist(),
+            efficiency_rate_pct=grouped["efficiency_rate_pct"].tolist(),
+            granularity=granularity,
+        )
+    )
+
+
+def build_collections_bucket_base(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+) -> pd.DataFrame:
+    all_months = metric_4_collections_by_dpd_all_months(
+        con,
+        product_type=product_type,
+        region=region,
+        city=city,
+    )
+    rows: list[dict] = []
+    for month, payload in all_months.get("series", {}).items():
+        buckets = payload.get("buckets", DPD_BUCKET_ORDER)
+        for bucket, emi_due, collected, efficiency in zip(
+            buckets,
+            payload.get("emi_due_cr", []),
+            payload.get("amount_collected_cr", []),
+            payload.get("efficiency_rate_pct", []),
+        ):
+            rows.append(
+                {
+                    "selected_month": month,
+                    "start_bucket": bucket,
+                    "emi_due_cr": float(emi_due or 0.0),
+                    "amount_collected_cr": float(collected or 0.0),
+                    "efficiency_rate_pct": float(efficiency or 0.0),
+                }
+            )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "selected_month",
+                "start_bucket",
+                "emi_due_cr",
+                "amount_collected_cr",
+                "efficiency_rate_pct",
+            ]
+        )
+    return pd.DataFrame(rows)
+
+
+def metric_4_from_base(
+    collections_bucket_base_df: pd.DataFrame,
+    *,
+    selected_month: str,
+) -> dict:
+    selected_month = _normalize_period_key(selected_month) or selected_month
+    if collections_bucket_base_df.empty:
+        return dict(
+            CollectionsByDPDBucket(
+                selected_month=selected_month,
+                buckets=DPD_BUCKET_ORDER,
+                emi_due_cr=[0.0] * 5,
+                amount_collected_cr=[0.0] * 5,
+                efficiency_rate_pct=[0.0] * 5,
+            )
+        )
+
+    month_df = collections_bucket_base_df[
+        collections_bucket_base_df["selected_month"].astype(str) == selected_month
+    ].copy()
+    if month_df.empty:
+        return dict(
+            CollectionsByDPDBucket(
+                selected_month=selected_month,
+                buckets=DPD_BUCKET_ORDER,
+                emi_due_cr=[0.0] * 5,
+                amount_collected_cr=[0.0] * 5,
+                efficiency_rate_pct=[0.0] * 5,
+            )
+        )
+
+    month_df = month_df.set_index("start_bucket")
+    return dict(
+        CollectionsByDPDBucket(
+            selected_month=selected_month,
+            buckets=DPD_BUCKET_ORDER,
+            emi_due_cr=[
+                round(float(month_df.loc[b, "emi_due_cr"]), 2) if b in month_df.index else 0.0
+                for b in DPD_BUCKET_ORDER
+            ],
+            amount_collected_cr=[
+                round(float(month_df.loc[b, "amount_collected_cr"]), 2) if b in month_df.index else 0.0
+                for b in DPD_BUCKET_ORDER
+            ],
+            efficiency_rate_pct=[
+                round(float(month_df.loc[b, "efficiency_rate_pct"]), 1) if b in month_df.index else 0.0
+                for b in DPD_BUCKET_ORDER
+            ],
+        )
+    )
+
+
+def build_collections_display_views(
+    collections_ts_base_df: pd.DataFrame,
+    collections_bucket_base_df: pd.DataFrame,
+    recent_months: int = 3,
+) -> dict:
+    available_months = (
+        sorted(collections_bucket_base_df["selected_month"].astype(str).unique().tolist())
+        if not collections_bucket_base_df.empty
+        else []
+    )
+    recent_views = {
+        month: metric_4_from_base(collections_bucket_base_df, selected_month=month)
+        for month in available_months[-recent_months:]
+    }
+    return {
+        "m3_monthly": collections_time_series_from_base(collections_ts_base_df, granularity="monthly"),
+        "m3_quarterly": collections_time_series_from_base(collections_ts_base_df, granularity="quarterly"),
+        "m4": {
+            "available_months": available_months,
+            "default_month": available_months[-1] if available_months else None,
+            "recent_views": recent_views,
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Transition Matrix helpers (shared by M5–M8)
 # ---------------------------------------------------------------------------
@@ -1319,3 +1535,130 @@ def metric_9_cohort_repayment(
         target_curve=target_curve,
         has_target_curve=target_curve is not None,
     )
+
+
+def build_cohort_repayment_base(
+    con: duckdb.DuckDBPyConnection,
+    product_type: str | None = None,
+    region: str | None = None,
+    city: str | None = None,
+    has_schedule: bool = False,
+) -> pd.DataFrame:
+    metric = dict(
+        metric_9_cohort_repayment(
+            con,
+            product_type=product_type,
+            region=region,
+            city=city,
+            has_schedule=has_schedule,
+        )
+    )
+    cohorts = metric.get("cohorts", [])
+    mob_axis = metric.get("mob_axis", [])
+    repayment_rates = metric.get("repayment_rates", {})
+    target_curve = metric.get("target_curve") or []
+    has_target_curve_flag = bool(metric.get("has_target_curve"))
+
+    rows: list[dict] = []
+    for cohort in cohorts:
+        rates = repayment_rates.get(cohort, [])
+        for idx, mob in enumerate(mob_axis):
+            rows.append(
+                {
+                    "cohort_month": cohort,
+                    "mob": int(mob),
+                    "repayment_rate_pct": (
+                        None if idx >= len(rates) or rates[idx] is None else float(rates[idx])
+                    ),
+                    "target_repayment_rate_pct": (
+                        None if not has_target_curve_flag or idx >= len(target_curve) else float(target_curve[idx])
+                    ),
+                }
+            )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "cohort_month",
+                "mob",
+                "repayment_rate_pct",
+                "target_repayment_rate_pct",
+            ]
+        )
+    return pd.DataFrame(rows)
+
+
+def cohort_repayment_from_base(
+    cohort_base_df: pd.DataFrame,
+) -> dict:
+    if cohort_base_df.empty:
+        return dict(
+            CohortRepaymentRate(
+                cohorts=[],
+                mob_axis=[],
+                repayment_rates={},
+                target_curve=None,
+                has_target_curve=False,
+            )
+        )
+
+    base_df = cohort_base_df.copy()
+    base_df["cohort_month"] = base_df["cohort_month"].astype(str)
+    base_df["mob"] = pd.to_numeric(base_df["mob"], errors="coerce")
+    base_df = base_df.dropna(subset=["mob"]).copy()
+    if base_df.empty:
+        return dict(
+            CohortRepaymentRate(
+                cohorts=[],
+                mob_axis=[],
+                repayment_rates={},
+                target_curve=None,
+                has_target_curve=False,
+            )
+        )
+
+    base_df["mob"] = base_df["mob"].astype(int)
+    cohorts = sorted(base_df["cohort_month"].dropna().unique().tolist())
+    mob_axis = sorted(base_df["mob"].unique().tolist())
+
+    repayment_rates: dict[str, list[float | None]] = {}
+    for cohort in cohorts:
+        c_df = base_df[base_df["cohort_month"] == cohort].set_index("mob")
+        rates: list[float | None] = []
+        for mob in mob_axis:
+            if mob in c_df.index:
+                value = c_df.loc[mob, "repayment_rate_pct"]
+                rates.append(None if pd.isna(value) else round(float(value), 2))
+            else:
+                rates.append(None)
+        repayment_rates[cohort] = rates
+
+    has_target_curve = (
+        "target_repayment_rate_pct" in base_df.columns
+        and base_df["target_repayment_rate_pct"].notna().any()
+    )
+    target_curve = None
+    if has_target_curve:
+        target_map = (
+            base_df.dropna(subset=["target_repayment_rate_pct"])
+            .drop_duplicates(subset=["mob"])
+            .set_index("mob")["target_repayment_rate_pct"]
+            .to_dict()
+        )
+        target_curve = [round(float(target_map.get(mob, 0.0)), 2) for mob in mob_axis]
+
+    return dict(
+        CohortRepaymentRate(
+            cohorts=cohorts,
+            mob_axis=mob_axis,
+            repayment_rates=repayment_rates,
+            target_curve=target_curve,
+            has_target_curve=has_target_curve,
+        )
+    )
+
+
+def build_cohort_display_view(
+    cohort_base_df: pd.DataFrame,
+) -> dict:
+    return cohort_repayment_from_base(cohort_base_df)

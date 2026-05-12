@@ -16,6 +16,9 @@ from tools.metric_engine import (
     metric_3_collections_ts,
     metric_4_collections_by_dpd_all_months,
     metric_9_cohort_repayment,
+    collections_time_series_from_base,
+    metric_4_from_base,
+    cohort_repayment_from_base,
     transition_snapshot_options_from_base,
     transition_matrices_from_base,
 )
@@ -189,7 +192,9 @@ def display_metric_3(data: dict) -> None:
 
 
 def display_metric_3_interactive(
-    db_path: Path | None,
+    session_path: Path | None,
+    collections_views_path: str | None,
+    collections_ts_base_path: str | None,
     fallback_monthly: dict,
     fallback_quarterly: dict,
 ) -> None:
@@ -198,6 +203,43 @@ def display_metric_3_interactive(
         "m3_quarterly": fallback_quarterly,
     }
 
+    try:
+        views_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            collections_views_path,
+            "collections_views.json",
+        )
+        if views_artifact_path and views_artifact_path.exists():
+            views_payload = _load_collections_views_cached(
+                str(views_artifact_path),
+                views_artifact_path.stat().st_mtime,
+            )
+            if views_payload.get("m3_monthly", {}).get("periods"):
+                display_metric_3(
+                    {
+                        "m3_monthly": views_payload.get("m3_monthly", {}),
+                        "m3_quarterly": views_payload.get("m3_quarterly", {}),
+                    }
+                )
+                return
+
+        base_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            collections_ts_base_path,
+            "collections_time_series_base.parquet",
+        )
+        if base_artifact_path and base_artifact_path.exists():
+            live_data = _compute_metric_3_from_base_cached(
+                str(base_artifact_path),
+                base_artifact_path.stat().st_mtime,
+            )
+            display_metric_3(live_data)
+            return
+
+    except Exception:
+        pass
+
+    db_path = session_path / "portfolio.duckdb" if session_path else None
     if not db_path or not db_path.exists():
         display_metric_3(fallback_data)
         return
@@ -224,21 +266,22 @@ def display_metric_3_interactive(
 def display_metric_4(data: dict) -> None:
     available_months = data.get("available_months", [])
     series = data.get("series", {})
+    selectable_months = [month for month in available_months if month in series] or list(series.keys())
 
-    if not available_months or not series:
+    if not selectable_months or not series:
         st.info("Metric 4 is unavailable for this dataset because a prior month-end DPD snapshot is required.")
         return
 
     default_month = data.get("default_month")
     default_index = (
-        available_months.index(default_month)
-        if default_month in available_months
-        else len(available_months) - 1
+        selectable_months.index(default_month)
+        if default_month in selectable_months
+        else len(selectable_months) - 1
     )
 
     selected_month = st.selectbox(
         "Reporting Month",
-        options=available_months,
+        options=selectable_months,
         index=default_index,
         format_func=_format_month_label,
         key="metric_4_month_selector",
@@ -325,15 +368,106 @@ def display_metric_4(data: dict) -> None:
 
 
 def display_metric_4_interactive(
-    db_path: Path | None,
+    session_path: Path | None,
+    collections_views_path: str | None,
+    collections_bucket_base_path: str | None,
     fallback_data: dict,
 ) -> None:
-    if not db_path or not db_path.exists():
-        display_metric_4(fallback_data)
-        return
-
-    con = None
     try:
+        views_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            collections_views_path,
+            "collections_views.json",
+        )
+        bucket_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            collections_bucket_base_path,
+            "collections_bucket_base.parquet",
+        )
+
+        views_payload = {}
+        available_months: list[str] = []
+        recent_views: dict = {}
+        default_month = None
+        if views_artifact_path and views_artifact_path.exists():
+            views_payload = _load_collections_views_cached(
+                str(views_artifact_path),
+                views_artifact_path.stat().st_mtime,
+            )
+            m4_payload = views_payload.get("m4", {})
+            available_months = m4_payload.get("available_months", [])
+            recent_views = m4_payload.get("recent_views", {})
+            default_month = m4_payload.get("default_month")
+
+        if not available_months and bucket_artifact_path and bucket_artifact_path.exists():
+            bucket_base_df = _load_collections_bucket_base_cached(
+                str(bucket_artifact_path),
+                bucket_artifact_path.stat().st_mtime,
+            )
+            if not bucket_base_df.empty:
+                available_months = sorted(bucket_base_df["selected_month"].astype(str).unique().tolist())
+                default_month = available_months[-1] if available_months else None
+
+        if available_months:
+            default_index = (
+                available_months.index(default_month)
+                if default_month in available_months
+                else len(available_months) - 1
+            )
+            selected_month = st.selectbox(
+                "Reporting Month",
+                options=available_months,
+                index=default_index,
+                format_func=_format_month_label,
+                key="metric_4_month_selector",
+            )
+
+            if selected_month in recent_views:
+                display_metric_4(
+                    {
+                        "available_months": available_months,
+                        "default_month": default_month,
+                        "series": {selected_month: recent_views[selected_month]},
+                    }
+                )
+                return
+
+            cache_path = _metric_4_view_cache_path(session_path, selected_month)
+            if cache_path and cache_path.exists():
+                payload = _load_metric_4_view_file_cached(
+                    str(cache_path),
+                    cache_path.stat().st_mtime,
+                )
+                display_metric_4(
+                    {
+                        "available_months": available_months,
+                        "default_month": default_month,
+                        "series": {selected_month: payload},
+                    }
+                )
+                return
+
+            if bucket_artifact_path and bucket_artifact_path.exists():
+                payload = _compute_metric_4_from_base_cached(
+                    str(bucket_artifact_path),
+                    bucket_artifact_path.stat().st_mtime,
+                    selected_month,
+                )
+                _persist_metric_4_view(session_path, selected_month, payload)
+                display_metric_4(
+                    {
+                        "available_months": available_months,
+                        "default_month": default_month,
+                        "series": {selected_month: payload},
+                    }
+                )
+                return
+
+        db_path = session_path / "portfolio.duckdb" if session_path else None
+        if not db_path or not db_path.exists():
+            display_metric_4(fallback_data)
+            return
+
         con = duckdb.connect(str(db_path), read_only=True)
         available_tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
         if "schedule_clean" not in available_tables:
@@ -344,7 +478,7 @@ def display_metric_4_interactive(
     except Exception:
         display_metric_4(fallback_data)
     finally:
-        if con is not None:
+        if "con" in locals() and con is not None:
             con.close()
 
 
@@ -480,7 +614,47 @@ def _load_transition_base_cached(
 
 
 @st.cache_data(show_spinner=False)
+def _load_collections_time_series_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> pd.DataFrame:
+    return pd.read_parquet(parquet_path_str)
+
+
+@st.cache_data(show_spinner=False)
+def _load_collections_bucket_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> pd.DataFrame:
+    return pd.read_parquet(parquet_path_str)
+
+
+@st.cache_data(show_spinner=False)
+def _load_cohort_repayment_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> pd.DataFrame:
+    return pd.read_parquet(parquet_path_str)
+
+
+@st.cache_data(show_spinner=False)
 def _load_transition_views_cached(
+    json_path_str: str,
+    json_mtime: float,
+) -> dict:
+    return json.loads(Path(json_path_str).read_text())
+
+
+@st.cache_data(show_spinner=False)
+def _load_collections_views_cached(
+    json_path_str: str,
+    json_mtime: float,
+) -> dict:
+    return json.loads(Path(json_path_str).read_text())
+
+
+@st.cache_data(show_spinner=False)
+def _load_cohort_repayment_view_cached(
     json_path_str: str,
     json_mtime: float,
 ) -> dict:
@@ -502,6 +676,37 @@ def _compute_transition_matrices_cached(
         selected_end=selected_end,
         averaging_window_months=averaging_window_months,
     )
+
+
+@st.cache_data(show_spinner=False)
+def _compute_metric_3_from_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> dict:
+    base_df = _load_collections_time_series_base_cached(parquet_path_str, parquet_mtime)
+    return {
+        "m3_monthly": collections_time_series_from_base(base_df, granularity="monthly"),
+        "m3_quarterly": collections_time_series_from_base(base_df, granularity="quarterly"),
+    }
+
+
+@st.cache_data(show_spinner=False)
+def _compute_metric_4_from_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+    selected_month: str,
+) -> dict:
+    base_df = _load_collections_bucket_base_cached(parquet_path_str, parquet_mtime)
+    return metric_4_from_base(base_df, selected_month=selected_month)
+
+
+@st.cache_data(show_spinner=False)
+def _compute_metric_9_from_base_cached(
+    parquet_path_str: str,
+    parquet_mtime: float,
+) -> dict:
+    base_df = _load_cohort_repayment_base_cached(parquet_path_str, parquet_mtime)
+    return cohort_repayment_from_base(base_df)
 
 
 @st.cache_data(show_spinner=False)
@@ -662,9 +867,43 @@ def display_metric_9(data: dict) -> None:
 
 
 def display_metric_9_interactive(
-    db_path: Path | None,
+    session_path: Path | None,
+    cohort_view_path: str | None,
+    cohort_base_path: str | None,
     fallback_data: dict,
 ) -> None:
+    try:
+        view_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            cohort_view_path,
+            "cohort_repayment_view.json",
+        )
+        if view_artifact_path and view_artifact_path.exists():
+            view_data = _load_cohort_repayment_view_cached(
+                str(view_artifact_path),
+                view_artifact_path.stat().st_mtime,
+            )
+            if view_data.get("cohorts"):
+                display_metric_9(view_data)
+                return
+
+        base_artifact_path = _resolve_session_artifact_path(
+            session_path,
+            cohort_base_path,
+            "cohort_repayment_base.parquet",
+        )
+        if base_artifact_path and base_artifact_path.exists():
+            base_data = _compute_metric_9_from_base_cached(
+                str(base_artifact_path),
+                base_artifact_path.stat().st_mtime,
+            )
+            if base_data.get("cohorts"):
+                display_metric_9(base_data)
+                return
+    except Exception:
+        pass
+
+    db_path = session_path / "portfolio.duckdb" if session_path else None
     if not db_path or not db_path.exists():
         display_metric_9(fallback_data)
         return
@@ -793,6 +1032,35 @@ def _resolve_session_artifact_path(
             return repo_candidate
 
     return None
+
+
+def _metric_4_view_cache_path(
+    session_path: Path | None,
+    selected_month: str,
+) -> Path | None:
+    if not session_path:
+        return None
+    return session_path / "artifacts" / "collections_views" / f"metric4__{selected_month}.json"
+
+
+@st.cache_data(show_spinner=False)
+def _load_metric_4_view_file_cached(
+    json_path_str: str,
+    json_mtime: float,
+) -> dict:
+    return json.loads(Path(json_path_str).read_text())
+
+
+def _persist_metric_4_view(
+    session_path: Path | None,
+    selected_month: str,
+    payload: dict,
+) -> None:
+    cache_path = _metric_4_view_cache_path(session_path, selected_month)
+    if not cache_path or cache_path.exists():
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(payload, indent=2))
 
 
 def _lookup_transition_view_from_cache(
@@ -1077,7 +1345,9 @@ def display_metrics_container(
     st.markdown("---")
     st.markdown("## Overall Collections Efficiency - Time Series")
     display_metric_3_interactive(
-        session_path / "portfolio.duckdb" if session_path else None,
+        session_path,
+        artifacts.get("collections_views"),
+        artifacts.get("collections_time_series_base"),
         m3_monthly,
         m3_quarterly,
     )
@@ -1087,12 +1357,16 @@ def display_metrics_container(
     st.markdown("## Collections Efficiency by DPD Bucket")
     if m4:
         display_metric_4_interactive(
-            session_path / "portfolio.duckdb" if session_path else None,
+            session_path,
+            artifacts.get("collections_views"),
+            artifacts.get("collections_bucket_base"),
             m4,
         )
     elif m4_latest and "buckets" in m4_latest:
         display_metric_4_interactive(
-            session_path / "portfolio.duckdb" if session_path else None,
+            session_path,
+            artifacts.get("collections_views"),
+            artifacts.get("collections_bucket_base"),
             {
                 "available_months": [m4_latest.get("selected_month")],
                 "default_month": m4_latest.get("selected_month"),
@@ -1121,7 +1395,9 @@ def display_metrics_container(
     st.markdown("---")
     st.markdown("## Principal Repayment Rate by Cohort")
     display_metric_9_interactive(
-        session_path / "portfolio.duckdb" if session_path else None,
+        session_path,
+        artifacts.get("cohort_repayment_view"),
+        artifacts.get("cohort_repayment_base"),
         m9,
     )
             

@@ -28,8 +28,13 @@ from tools.metric_engine import (
     metric_4_collections_by_dpd_all_months,
     metric_5_to_8_transition,
     metric_9_cohort_repayment,
+    build_collections_time_series_base,
+    build_collections_bucket_base,
+    build_collections_display_views,
     build_transition_base,
     build_transition_display_views,
+    build_cohort_repayment_base,
+    build_cohort_display_view,
 )
 
 
@@ -144,6 +149,30 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
         transition_views_path = artifacts_dir / "transition_views.json"
         transition_views_path.write_text(json.dumps(transition_views, indent=2))
 
+        collections_ts_base_df = build_collections_time_series_base(con, **filter_kwargs)
+        collections_ts_base_path = artifacts_dir / "collections_time_series_base.parquet"
+        collections_ts_base_df.to_parquet(collections_ts_base_path, index=False)
+        collections_bucket_base_df = build_collections_bucket_base(con, **filter_kwargs)
+        collections_bucket_base_path = artifacts_dir / "collections_bucket_base.parquet"
+        collections_bucket_base_df.to_parquet(collections_bucket_base_path, index=False)
+        collections_views = build_collections_display_views(
+            collections_ts_base_df,
+            collections_bucket_base_df,
+        )
+        collections_views_path = artifacts_dir / "collections_views.json"
+        collections_views_path.write_text(json.dumps(collections_views, indent=2))
+
+        cohort_base_df = build_cohort_repayment_base(
+            con,
+            has_schedule=has_schedule,
+            **filter_kwargs,
+        )
+        cohort_base_path = artifacts_dir / "cohort_repayment_base.parquet"
+        cohort_base_df.to_parquet(cohort_base_path, index=False)
+        cohort_view = build_cohort_display_view(cohort_base_df)
+        cohort_view_path = artifacts_dir / "cohort_repayment_view.json"
+        cohort_view_path.write_text(json.dumps(cohort_view, indent=2))
+
         metrics_dict = {
             "m1": dict(m1),
             "m2": dict(m2),
@@ -157,8 +186,13 @@ def _make_compute_metrics_tool(con: duckdb.DuckDBPyConnection):
             "m8": dict(m8),
             "m9": dict(m9),
             "artifacts": {
+                "collections_time_series_base": str(collections_ts_base_path),
+                "collections_bucket_base": str(collections_bucket_base_path),
+                "collections_views": str(collections_views_path),
                 "transition_base": str(transition_base_path),
                 "transition_views": str(transition_views_path),
+                "cohort_repayment_base": str(cohort_base_path),
+                "cohort_repayment_view": str(cohort_view_path),
             },
             "meta": {
                 "filters": filter_kwargs,
